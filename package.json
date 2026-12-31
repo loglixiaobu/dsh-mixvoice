@@ -1,7 +1,7 @@
 {
   "name": "dsh-mixvoice",
-  "version": "0.2.0",
-  "description": "Chinese and English dictation with optional local Qwen3-ASR, a glossary and phrase review for DeepSeek Harness.",
+  "version": "0.3.0",
+  "description": "Lightweight Chinese and English dictation with DSH Voice input, a personal glossary and phrase review. No dedicated GPU required.",
   "type": "module",
   "license": "MIT",
   "author": "loglixiaobu",
@@ -15,9 +15,8 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "host/*.js", "scripts/setup-qwen.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "scripts": {
-    "setup:qwen": "node scripts/setup-qwen.js",
     "build": "node scripts/build.js",
     "test": "node --test test/*.test.js",
     "check": "node scripts/build.js --check && node --check index.js && node --check client.js && npm test"

@@ -33,6 +33,19 @@ function encodeAudio(samples) {
   return btoa(s)
 }
 
+// A single gain for the whole phrase preserves consonants and pauses. Apply it
+// to the local decoder's input only, never to playback or to a later cloud retry.
+function liftQuiet(samples) {
+  let peak = 0
+  for (let i = 0; i < samples.length; i++) {
+    peak = Math.max(peak, Math.abs(samples[i]))
+    if (peak >= 0.1) return samples
+  }
+  if (!peak) return samples
+  const gain = Math.min(32, 0.2 / peak)
+  return samples.map(x => x * gain)
+}
+
 // Native Web Audio resampling is preferred. Carry fractional sample weights across
 // callbacks on browsers that only support a device-rate AudioContext.
 function resampler(sampleRate) {
@@ -64,15 +77,52 @@ function phraseLimit(catalog) {
   return Math.floor(Math.min(18 * RATE, catalog.maxDurationSeconds * RATE, (catalog.maxAudioBytes - 44) / 2) / FRAME)
 }
 
-function segmenter({ limit, pauseMs, emit }) {
+// Two inexpensive energy gates share one frame buffer. The sensitive one can
+// recover quiet speech; the ordinary one keeps the previous onset and pause
+// boundaries on normal microphones. Neither runs another recognition pass.
+function energyGate(sensitive) {
+  let noise = sensitive ? 0.0002 : 0.0015
+  const gate = {
+    voiced: 0, quiet: 0, start: 0,
+    reset() { gate.voiced = gate.quiet = 0 },
+    take(rms, index, hum) {
+      // Learn a steady onset before it can keep a whole take alive. Never
+      // throw out an established phrase when the background becomes steady.
+      if (hum && gate.voiced < 12) {
+        noise = rms
+        gate.voiced = 0
+      }
+      const threshold = Math.max(sensitive ? 0.00055 : 0.004, Math.min(0.022, noise * 3))
+      // If a fan starts mid-phrase, count the stable tail as a pause, but
+      // keep the words already captured and don't raise their noise floor.
+      if (!hum && rms > threshold) {
+        if (!gate.voiced) gate.start = index
+        gate.voiced++; gate.quiet = 0
+      } else {
+        if (!gate.voiced) noise += (rms - noise) * (sensitive && rms < noise ? 0.25 : 0.04)
+        gate.quiet++
+        if (gate.voiced < 3 && gate.quiet >= 8) gate.voiced = 0
+      }
+    },
+  }
+  return gate
+}
+
+function segmenter({ limit, pauseMs, emit, local = true }) {
   if (!Number.isSafeInteger(limit) || limit < 50) throw new Error('invalid-audio')
   const hang = Math.round(pauseMs / 20)
   const retained = Math.min(14, Math.floor(limit / 4))
-  let frames = [], voiced = 0, quiet = 0, noise = 0.0015, rms = 0, idle = 0
+  const regular = energyGate(false), soft = local ? energyGate(true) : null
+  const recent = new Float32Array(12)
+  let cursor = 0, loud = false
+  let gate = soft ?? regular, frames = [], rms = 0, idle = 0, index = 0
   let pending = new Float32Array(FRAME), offset = 0
   function flush() {
-    const chunk = frames, keep = voiced >= 3
-    frames = []; voiced = 0; quiet = 0
+    const chunk = frames, keep = gate.voiced >= 3
+    frames = []; regular.reset(); soft?.reset(); gate = soft ?? regular
+    // Ambient sound continues across phrase boundaries. Relearning the same fan
+    // here would reset the idle timer and could enqueue noise on an early Stop.
+    loud = false
     if (!keep) return
     const audio = new Float32Array(chunk.length * FRAME)
     chunk.forEach((f, i) => audio.set(f, i * FRAME))
@@ -82,28 +132,49 @@ function segmenter({ limit, pauseMs, emit }) {
     let power = 0
     for (const v of frame) power += v * v
     rms = Math.sqrt(power / FRAME)
-    const active = rms > Math.max(0.004, Math.min(0.022, noise * 3))
-    if (!active && !voiced) noise = 0.96 * noise + 0.04 * rms
-    frames.push(frame)
-    if (active) {
-      voiced++; quiet = 0; idle = 0
-    } else {
-      quiet++; idle++
-      if (voiced < 3 && quiet >= 8) voiced = 0
-      if (!voiced && frames.length > retained) frames.splice(0, frames.length - retained)
+    let hum = false
+    if (local) {
+      recent[cursor++ % recent.length] = rms
+      hum = rms > 0 && rms < 0.02 && cursor >= recent.length && Math.min(...recent) * 1.35 > Math.max(...recent)
+    }
+    regular.take(rms, index, hum)
+    if (gate === soft) {
+      soft.take(rms, index, hum)
+      if (!regular.voiced) loud = false
+      else if (rms >= 0.014 && !regular.quiet) loud = true
+      // One bump or key press isn't sufficient to replace a quiet phrase.
+      if (loud && regular.voiced >= 3) {
+        // Only realign a provisional start. Never truncate an established phrase.
+        if (frames.length <= retained + 35) {
+          const extra = frames.length - (index - regular.start) - retained
+          if (extra > 0) frames.splice(0, extra)
+        }
+        gate = regular
+      }
+    }
+    index++; frames.push(frame)
+    const { voiced, quiet } = gate
+    idle = quiet ? idle + 1 : 0
+    if (!voiced) {
+      if (frames.length > retained) frames.splice(0, frames.length - retained)
+      gate = soft ?? regular
     }
     // Prefer a brief lull near the cap over a hard cut inside the next word.
     if (frames.length >= limit || (voiced && (quiet >= hang || (frames.length >= 0.85 * limit && quiet >= 6)))) flush()
   }
   return {
     push(input) {
+      let peak = 0
       for (let i = 0; i < input.length;) {
         const n = Math.min(FRAME - offset, input.length - i)
         pending.set(input.subarray(i, i + n), offset)
         offset += n; i += n
-        if (offset === FRAME) { take(pending); pending = new Float32Array(FRAME); offset = 0 }
+        if (offset === FRAME) {
+          take(pending); peak = Math.max(peak, rms)
+          pending = new Float32Array(FRAME); offset = 0
+        }
       }
-      return { level: Math.min(1, rms * 12), idleMs: idle * 20 }
+      return { level: Math.min(1, Math.sqrt(peak * 12)), idleMs: idle * 20 }
     },
     finish() { if (offset) { take(pending); offset = 0 }; flush() },
   }
@@ -112,13 +183,32 @@ function segmenter({ limit, pauseMs, emit }) {
 // src/text.js
 // Literal mappings, not model prompts. Never feed a replacement into another rule.
 const commonTerms = [
-  'DSH', 'D S H => DSH', 'DeepSeek', 'deep seek => DeepSeek',
+  'DSH', 'DeepSeek', 'deep seek => DeepSeek', 'Codex', 'Claude Code', 'MixVoice',
   'GitHub', 'git hub => GitHub', 'gitthub => GitHub', 'GitLab', 'VS Code',
+  'V S Code => VS Code', 'Visual Studio Code', 'viual studio code => Visual Studio Code',
   'Python', 'pyython => Python', 'PyTorch', 'NumPy', 'pandas', 'Jupyter',
-  'TypeScript', 'type script => TypeScript', 'JavaScript', 'java script => JavaScript',
-  'Node.js', 'node js => Node.js', 'ChatGPT', 'OpenAI', 'Markdown', 'JSON',
+  'TypeScript', 'type script => TypeScript', 'typepescript => TypeScript', 'JavaScript', 'java script => JavaScript',
+  'Node.js', 'node js => Node.js', 'ChatGPT', 'OpenAI', 'Markdown', 'JSON', 'README',
   'HTML', 'CSS', 'SQL', 'CSV', 'PDF', 'URL', 'HTTP', 'HTTPS', 'API', 'SDK',
-  'MCP', 'GPU', 'CPU', 'LLM', 'Docker', 'Windows', 'macOS', 'Linux',
+  'MCP', 'GPU', 'CPU', 'LLM', 'Docker', 'Windows', 'macOS', 'Linux', 'lininux => Linux',
+]
+
+// Ambiguous words are ordinary English outside their context. These functions
+// see only the unprotected input, never the output of another replacement.
+const repository = /\b(?:git(?: ?hub|thub| ?lab)?|repo(?:sitory)?|commits?|branches|branch|merge|merged|merging)\b|仓库|分支|合并/i
+function nearRepository(part, i) {
+  const left = part.slice(Math.max(0, i - 100), i).split(/[。！？.!?\n]/).at(-1)
+  const right = part.slice(i, i + 100).split(/[。！？.!?\n]/, 1)[0]
+  return repository.test(left + right)
+}
+const officeName = (hit, i, part) => /\p{Script=Han}\s*$/u.test(part.slice(0, i)) || /^\s*\p{Script=Han}/u.test(part.slice(i + hit.length))
+  ? hit[0].toUpperCase() + hit.slice(1).toLowerCase() : hit
+const contextualTerms = [
+  ['poll request', (hit, i, part) => nearRepository(part, i) ? 'pull request' : hit],
+  ['poll requests', (hit, i, part) => nearRepository(part, i) ? 'pull requests' : hit],
+  ['read me', (hit, i, part) => /^(?:\.md\b|\s+file\b)/i.test(part.slice(i + hit.length)) ||
+    (nearRepository(part, i) && /\b(?:the|a|our|this|its|your)\s+$/i.test(part.slice(0, i))) ? 'README' : hit],
+  ['excel', officeName], ['zoom', officeName],
 ]
 
 function readRules(source) {
@@ -139,10 +229,14 @@ const wordChar = /[a-zA-Z\d_]/
 const quotePattern = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 function formatter(source = '', smart = true) {
-  const lookup = new Map()
-  for (const [a, b] of [...(smart ? readRules(commonTerms.join('\n')).rules : []), ...(readRules(source).rules ?? [])]) {
-    lookup.set(a.toLowerCase(), b)
+  const lookup = new Map(smart ? contextualTerms : [])
+  if (smart) {
+    for (const [a, b] of readRules(commonTerms.join('\n')).rules) {
+      lookup.set(a.toLowerCase(), b)
+      if (/^[A-Z]{3,5}$/.test(a) && a !== 'README') lookup.set([...a].join(' ').toLowerCase(), b)
+    }
   }
+  for (const [a, b] of readRules(source).rules ?? []) lookup.set(a.toLowerCase(), b)
   const patterns = [...lookup.keys()].sort((a, b) => b.length - a.length).map(key => {
     const start = wordChar.test(key[0]) ? '(?<![a-z0-9_])' : ''
     const end = wordChar.test(key.at(-1)) ? '(?![a-z0-9_])' : ''
@@ -153,7 +247,10 @@ function formatter(source = '', smart = true) {
   const protectedParts = /(`[^`\n]*`|(?:https?:\/\/|www\.)[^\s\u3000-\u9fff]+|[\w.+-]+@[\w.-]+|(?:[a-z]:[\\/]|[./~][\\/]|\/)[a-z0-9_./\\-]+)/gi
   return text => text.trim().split(protectedParts).map((part, i) => {
     if (i % 2) return part
-    const fixed = rules ? part.replace(rules, hit => lookup.get(hit.toLowerCase()) ?? hit) : part
+    const fixed = rules ? part.replace(rules, (hit, offset) => {
+      const replacement = lookup.get(hit.toLowerCase())
+      return typeof replacement === 'function' ? replacement(hit, offset, part) : replacement ?? hit
+    }) : part
     if (!smart) return fixed
     return fixed.replace(/(\p{Script=Han})[ \t]+(?=\p{Script=Han})/gu, '$1')
       .replace(/(\p{Script=Han})(?=[a-zA-Z])/gu, '$1 ')
@@ -175,7 +272,6 @@ function joinPhrases(rows, paragraphs = false) {
 
 // src/recognition.js
 const LOCAL = 'sensevoice-local'
-const QWEN = 'mixvoice-qwen3-asr'
 const DEFAULTS = Object.freeze({ language: 'auto', pauseMs: 680, smart: true, paragraphs: false, glossary: '' })
 
 function optionsFrom(data) {
@@ -197,13 +293,6 @@ function providerIssue(catalog, id) {
   const limit = phraseLimit(catalog)
   if (!Number.isSafeInteger(limit) || limit < 50) return 'invalid-audio'
   return ''
-}
-
-// Pick a local starting point only. A user-selected recognizer or an existing
-// take stays pinned even when the registry changes during a reconnect.
-function defaultLocal(catalog) {
-  const qwen = catalog?.providers.find(p => p.id === QWEN)
-  return qwen?.location === 'host-local' && !providerIssue(catalog, QWEN) ? QWEN : LOCAL
 }
 
 // Never inherit DSH's automatic provider. Cloud consent is in memory, per take.
@@ -231,8 +320,9 @@ async function recognize(api, samples, plan, signal) {
   const provider = current.providers.find(p => p.id === plan.providerId)
   if (provider.location !== plan.location || !provider.languages.includes(plan.language)) throw new Error('missingProvider')
   if (samples.length * 2 + 44 > current.maxAudioBytes || samples.length > 16000 * current.maxDurationSeconds) throw new Error('invalid-audio')
+  const input = plan.location === 'host-local' && plan.providerId === LOCAL ? liftQuiet(samples) : samples
   const response = await api.transcribe({
-    audioBase64: encodeAudio(samples), providerId: plan.providerId, language: plan.language,
+    audioBase64: encodeAudio(input), providerId: plan.providerId, language: plan.language,
   }, signal)
   signal.throwIfAborted()
   if (!response.ok) throw response.error
@@ -327,7 +417,7 @@ function preferences() {
 }
 
 const initial = () => ({
-  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, picked: false, consent: '',
+  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, consent: '',
   settings: false, changed: false, elapsed: 0, level: 0, asking: false, loading: false,
 })
 const isLive = phase => ['checking', 'starting', 'recording'].includes(phase)
@@ -336,13 +426,6 @@ const isLive = phase => ['checking', 'starting', 'recording'].includes(phase)
 function canCompare(catalog, id) {
   const engine = catalog?.providers.find(p => p.id === id)
   return engine?.location === 'host-local' && ['zh', 'en'].every(lang => engine.languages.includes(lang))
-}
-
-function suggestSenseVoice({ phase, loading, catalog, providerId, rows }) {
-  return phase === 'review' && !loading && providerId === QWEN && !rows.some(row => row.busy)
-    && catalog?.providers.some(p => p.id === LOCAL && p.location === 'host-local') && !providerIssue(catalog, LOCAL)
-    && rows.some(row => row.failedChoice?.providerId === QWEN && row.failedChoice.location === 'host-local'
-      && ['failed', 'service-unavailable', 'timeout'].includes(row.error))
 }
 
 function controller(api, capture = microphone, prefs = preferences(), foreground = () => !document.hidden && document.hasFocus()) {
@@ -356,10 +439,8 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
   const find = id => state.rows.find(row => row.id === id)
   const update = (id, change) => patch({ rows: state.rows.map(row => row.id === id ? { ...row, ...change } : row) })
   const plan = () => planFor(state.catalog, state.providerId, state.prefs.language, state.consent)
-  function setCatalog(catalog) {
-    const providerId = state.picked || state.rows.length ? state.providerId : defaultLocal(catalog)
-    patch({ catalog, providerId, loading: false })
-  }
+  // Refreshing the catalog must never change a user's explicit choice.
+  function setCatalog(catalog) { patch({ catalog, loading: false }) }
   function enqueue(row, choice, compare = false) {
     queue ??= recognitionQueue((task, signal) => recognize(api, task.samples, task.choice, signal), ({ id, choice, compare }, result) => {
       const current = find(id)
@@ -369,11 +450,11 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
           choice, ...result, text: result.error ? '' : normalize(result.raw),
         } : option)
         update(id, { alternatives, busy: alternatives.some(option => option.pending) })
-      } else if (result.error) update(id, { busy: false, error: result.error, failedChoice: choice })
+      } else if (result.error) update(id, { busy: false, error: result.error })
       else {
         const text = normalize(result.raw)
         const previous = current.text && current.text !== text ? current.text : current.previous
-        update(id, { busy: false, error: '', failedChoice: null, raw: result.raw, text, edited: false, previous, choice })
+        update(id, { busy: false, error: '', raw: result.raw, text, edited: false, previous, choice })
       }
     })
     queue.add({ id: row.id, samples: row.samples, choice, compare })
@@ -402,6 +483,10 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
   }
   function stop(note = '') {
     if (!isLive(state.phase)) return
+    if (!note && state.phase === 'checking' && !state.catalog && !state.rows.length) {
+      discard()
+      return
+    }
     const recorded = state.phase === 'recording'
     release()
     if (recorded) cutter?.finish()
@@ -456,9 +541,10 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
       return
     }
     if (!foreground()) { stop('hidden'); return }
-    let count = 0, last = 0, lastSound = 0
+    let count = 0, last = 0
     beforeRecording = state.rows.length
-    cutter = segmenter({ limit: phraseLimit(state.catalog), pauseMs: state.prefs.pauseMs, emit(samples) {
+    const local = choice.location === 'host-local' && choice.providerId === LOCAL
+    cutter = segmenter({ limit: phraseLimit(state.catalog), pauseMs: state.prefs.pauseMs, local, emit(samples) {
       if (state.rows.length >= ROW_LIMIT) return
       const row = { id: ++nextId, samples, busy: true, text: '', raw: '', choice, error: '', edited: false }
       patch({ rows: [...state.rows, row] })
@@ -470,10 +556,9 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
       if (!foreground()) { stop('hidden'); return }
       count += data.length
       const { level, idleMs } = cutter.push(data)
-      if (level > 0.045) lastSound = count
       if (count - last >= RATE / 12) {
         last = count
-        patch({ level, elapsed: Math.floor(count / RATE), note: count - lastSound > RATE * 4 ? 'quiet' : '' })
+        patch({ level, elapsed: Math.floor(count / RATE), note: idleMs >= 4000 ? 'quiet' : '' })
       }
       if (idleMs >= 30000) stop('idle')
       else if (count >= RATE * TAKE_SECONDS || state.rows.length >= ROW_LIMIT) stop('limit')
@@ -518,7 +603,7 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
     const option = row?.alternatives?.find(item => item.choice.language === language)
     if (state.phase !== 'review' || row?.busy || !option?.text) return
     const { text, choice, raw } = option
-    update(id, { text, choice, raw, error: '', failedChoice: null, edited: false, previous: row.text || row.previous, alternatives: null })
+    update(id, { text, choice, raw, error: '', edited: false, previous: row.text || row.previous, alternatives: null })
   }
   function save(values) {
     const prefs = optionsFrom(values)
@@ -550,12 +635,17 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
     start, stop, retry, compare, choose, show, refresh, save, insert, discard, cancelPending,
     hideComparison(id) { if (!find(id)?.busy) update(id, { alternatives: null }) },
     toggle(actions) { if (isLive(state.phase)) stop(); else if (!state.settings) void start(actions) },
-    close() { if (state.rows.length || isLive(state.phase)) { stop(); patch({ asking: true }) } else discard() },
+    close() {
+      if (state.settings) return
+      stop()
+      if (state.rows.length) patch({ asking: true })
+      else discard()
+    },
     keep() { patch({ asking: false }) },
     settings(settings) { patch({ settings }) },
     provider(providerId) {
       if (isLive(state.phase) || state.loading || state.rows.some(row => row.busy)) return
-      patch({ providerId, picked: true, consent: '', note: '',
+      patch({ providerId, consent: '', note: '',
         rows: state.rows.map(row => row.alternatives ? { ...row, alternatives: null } : row) })
     },
     confirmCloud(allow) { patch({ consent: allow ? state.providerId : '', note: '' }) },
@@ -573,7 +663,7 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
 // src/locale.js
 const NS = 'mixvoice-dictation'
 const zh = {
-  title: 'MixVoice 中英听写', short: '听写', toggle: 'MixVoice：开始或停止听写',
+  title: 'MixVoice 中英听写', short: '听写', toggle: 'MixVoice：开始或停止中英听写', cancelPreferences: '取消偏好编辑',
   start: '开始听写', more: '继续录音', stop: '停止', open: '中英听写选项与词表', close: '关闭听写',
   cancel: '取消', insert: '插入草稿', here: '插入当前光标处', lock: '输入框暂时不可编辑，请稍后插入。',
   changed: '草稿已变化。请重新放置光标，再点插入；不会自动发送。',
@@ -582,8 +672,6 @@ const zh = {
   remaining: '还有 {n} 句待识别', cancelPending: '取消剩余识别，保留录音', cancelled: '已取消识别，可回听、重试或补写。',
   privacy: '本地识别在 DSH 主机上运行。不会自动发送消息，切换会话或刷新前请先插入草稿。', edited: '已编辑',
   listen: '停顿后开始识别。说完点「停止」。', pending: '正在识别…',
-  qwenWait: '千问正在 DSH 主机上识别。首次或闲置后加载模型可能较慢。',
-  qwenRetry: '可在上方切换到 SenseVoice，再点该句的「重识别」，不用重录。',
   review: '点文字可修改，重识别只处理这一句。', phrase: '第 {n} 句',
   play: '回听', stopPlay: '停止播放', playbackFailed: '无法播放，请检查音频输出。',
   retry: '重识别', remove: '删除', previous: '恢复上一版', original: '用原文',
@@ -597,7 +685,7 @@ const zh = {
   missingService: '请在「插件」中启用 DSH 的「语音输入」，然后刷新引擎。',
   missingProvider: '找不到所选引擎。请刷新或选择其他引擎。',
   prepare: '本地模型尚未就绪。请在「语音输入」中准备模型，完成后刷新引擎。',
-  silent: '没听到清晰语音。请靠近麦克风再试。', quiet: '音量偏低，请检查麦克风。',
+  silent: '没听到清晰语音。请靠近麦克风再试。', quiet: '暂未检测到语音。请靠近麦克风说话，连续 30 秒无语音将自动停止。',
   idle: '已静音 30 秒，录音已停止。', limit: '本次录音已达上限，请先插入草稿。',
   disconnected: '麦克风已断开，已有内容仍可校对。', hidden: '窗口失去焦点，录音已停止。回到当前窗口后可重新开始。',
   denied: '请允许 DSH 或浏览器使用麦克风，然后重试。', noMic: '未找到麦克风，请检查输入设备。',
@@ -615,7 +703,7 @@ const zh = {
   volume: '麦克风音量', processing: '正在处理语音',
 }
 const en = {
-  title: 'MixVoice dictation', short: 'Dictate', toggle: 'MixVoice: start or stop dictation',
+  title: 'MixVoice dictation', short: 'Dictate', toggle: 'MixVoice: start or stop Chinese and English dictation', cancelPreferences: 'Cancel preference changes',
   start: 'Start dictation', more: 'Record more', stop: 'Stop', open: 'Chinese and English options and glossary', close: 'Close dictation',
   cancel: 'Cancel', insert: 'Insert into draft', here: 'Insert at current cursor', lock: 'The composer is busy. Insert when it is editable.',
   changed: 'The draft changed. Place the cursor again, then insert. Nothing will be sent.',
@@ -624,8 +712,6 @@ const en = {
   remaining: 'Phrases left: {n}', cancelPending: 'Cancel pending, keep audio', cancelled: 'Cancelled. Play, retry or type this phrase.',
   privacy: 'Local runs on the DSH host. No automatic sending. Insert before switching sessions or reloading.', edited: 'Edited',
   pending: 'Transcribing…', review: 'Edit any phrase or retry just that audio.', phrase: 'Phrase {n}',
-  qwenWait: 'Qwen is transcribing on the DSH host. The first phrase after startup or idle may take longer.',
-  qwenRetry: 'Switch to SenseVoice above and retry the phrase without recording again.',
   play: 'Play', stopPlay: 'Stop playback', playbackFailed: 'Playback failed. Check your output device.',
   retry: 'Retry', remove: 'Delete', previous: 'Restore previous', original: 'Use original',
   compare: 'Compare ZH/EN', hide: 'Hide comparison', compareHint: 'On host · Choose a result to replace this phrase. You can restore the previous text.',
@@ -638,7 +724,7 @@ const en = {
   missingService: 'Enable Voice input in DSH Plugins, then refresh recognizers.',
   missingProvider: 'Recognizer not found. Refresh or select a different one.',
   prepare: 'Prepare the local model in Voice input, then refresh recognizers.',
-  silent: 'No clear speech. Move closer to the microphone and try again.', quiet: 'Input is very quiet. Check your microphone.',
+  silent: 'No clear speech. Move closer to the microphone and try again.', quiet: 'No speech detected. Try moving closer. Recording stops after 30 seconds of silence.',
   idle: 'Stopped after 30 seconds of silence.', limit: 'Recording limit reached. Insert the draft before starting again.',
   disconnected: 'Microphone disconnected. You can still review the captured phrases.', hidden: 'Recording stopped when the window lost focus. Return here to start again.',
   denied: 'Allow microphone access for DSH or your browser, then retry.', noMic: 'No microphone found. Check the input device.',
@@ -751,6 +837,7 @@ function createViews(React) {
           disabled: !live && (locked || state.settings || state.asking || waiting),
         }),
       !live && button(icon('down', 13), () => open ? model.close() : model.show(inputActions), '', {
+        disabled: state.settings || state.asking,
         title: t(open ? 'close' : 'open'), 'aria-label': t(open ? 'close' : 'open'), 'aria-expanded': open, onMouseDown: preserve,
       }))
   }
@@ -773,8 +860,7 @@ function createViews(React) {
   function Phrase({ t, model, row, index, live, playing, play, allowRetry, allowCompare }) {
     const [deleting, ask] = useState(false)
     const label = t('phrase', { n: index + 1 })
-    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === QWEN ? 'Qwen3-ASR'
-      : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
+    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
     return h('div', { className: 'mxv-row' },
       row.busy && !row.text ? small(t('pending')) : h('textarea', {
         'aria-label': label, rows: Math.max(1, Math.min(4, Math.ceil(row.text.length / 46))),
@@ -843,17 +929,16 @@ function createViews(React) {
     const providers = catalog?.providers ?? []
     const provider = providers.find(p => p.id === providerId)
     const cloud = provider?.location === 'cloud'
-    const qwen = providerId === QWEN && provider?.location === 'host-local'
     const issue = model.issue(), warning = note || issue
     const allow = !!provider && !issue && (!cloud || consent === providerId) && !state.loading
     const allowCompare = allow && canCompare(catalog, providerId)
     const choices = providers.map(p => [p.id, `${t(p.location === 'cloud' ? 'cloud' : 'local')} · ${p.name}`])
-    if (!provider) choices.unshift([providerId, providerId])
+    if (!provider) choices.unshift([providerId, providerId === LOCAL ? 'SenseVoice' : t('provider')])
     const hint = provider && !provider.languages.includes(prefs.language)
     const checking = state.loading || phase === 'checking'
     const processing = busy || checking || phase === 'starting'
     const message = checking ? 'checking' : phase === 'starting' ? 'starting'
-      : warning ? '' : phase === 'recording' ? 'listen' : locked ? 'lock' : !rows.length ? 'ready' : ''
+      : warning ? '' : phase === 'recording' ? 'listen' : locked ? 'lock' : !rows.length && allow ? 'ready' : ''
     return h(React.Fragment, null,
       h('div', { className: 'mxv-bar' },
         select(t('provider'), providerId, choices, model.provider, live || busy || checking),
@@ -863,8 +948,6 @@ function createViews(React) {
       cloud && check(t('cloudConfirm'), consent === providerId, model.confirmCloud, live || busy || checking),
       hint && small(t('autoOnly')),
       processing && h('progress', { 'aria-label': t('processing') }),
-      qwen && busy && small(t('qwenWait')),
-      suggestSenseVoice(state) && small(t('qwenRetry')),
       message && h('div', { role: 'status' }, t(message)),
       !checking && warning && h('div', { role: 'status', className: 'mxv-bar' },
         h('span', null, t(warning)),
@@ -892,6 +975,7 @@ function createViews(React) {
     const locked = useInput(s => s.phase !== 'plain')
     if (state.phase === 'closed') return null
     const recording = state.phase === 'recording'
+    const closeLabel = t(state.settings ? 'cancelPreferences' : 'close')
     return h('section', { className: 'mxv', 'aria-label': t('title') },
       h('div', { className: 'mxv-bar' }, icon('wave', 18),
         h('strong', null, t(recording ? 'recording' : state.settings ? 'preferences' : 'title')),
@@ -899,7 +983,7 @@ function createViews(React) {
         recording && h('span', { className: 'mxv-meter', role: 'meter', 'aria-valuenow': Math.round(100 * state.level), 'aria-label': t('volume') },
           [0.35, 0.75, 1, 0.6, 0.9, 0.5, 0.35].map((x, key) => h('i', { key, style: { height: 3 + 15 * Math.min(1, state.level * x * 1.8) } }))),
         h('div', { className: 'mxv-space' }),
-        !state.asking && button(icon('close'), () => state.settings ? model.settings(false) : model.close(), '', { title: t('close'), 'aria-label': t('close') })),
+        !state.asking && button(icon('close'), () => state.settings ? model.settings(false) : model.close(), '', { title: closeLabel, 'aria-label': closeLabel })),
       state.asking ? h('div', { className: 'mxv-bar', role: 'alert' }, t('confirmClose'), button(t('keep'), model.keep, 'mxv-primary'),
         button(t('discard'), model.discard, 'mxv-danger')) : state.settings ? h(Preferences, { model, t, prefs: state.prefs }) :
         h(Review, { model, t, inputActions, state, locked, setup }))
@@ -923,9 +1007,9 @@ function speechApi(ctx, hints) {
       const response = await remote().catalog()
       signal.throwIfAborted()
       if (!response.ok) throw new Error('service-unavailable')
-      const catalog = response.value, id = defaultLocal(catalog)
-      hints.update({ engine: catalog.providers.find(p => p.id === id)?.name ?? '', issue: providerIssue(catalog, id) })
-      return response.value
+      const catalog = response.value
+      hints.update({ engine: catalog.providers.find(p => p.id === LOCAL)?.name ?? '', issue: providerIssue(catalog, LOCAL) })
+      return catalog
     },
     transcribe(request, signal) { return remote().transcribe(request, signal) },
   }

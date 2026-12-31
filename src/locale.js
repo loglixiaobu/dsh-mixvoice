@@ -1,6 +1,6 @@
 export const NS = 'mixvoice-dictation'
 export const zh = {
-  title: 'MixVoice 中英听写', short: '听写', toggle: 'MixVoice：开始或停止听写',
+  title: 'MixVoice 中英听写', short: '听写', toggle: 'MixVoice：开始或停止中英听写', cancelPreferences: '取消偏好编辑',
   start: '开始听写', more: '继续录音', stop: '停止', open: '中英听写选项与词表', close: '关闭听写',
   cancel: '取消', insert: '插入草稿', here: '插入当前光标处', lock: '输入框暂时不可编辑，请稍后插入。',
   changed: '草稿已变化。请重新放置光标，再点插入；不会自动发送。',
@@ -9,8 +9,6 @@ export const zh = {
   remaining: '还有 {n} 句待识别', cancelPending: '取消剩余识别，保留录音', cancelled: '已取消识别，可回听、重试或补写。',
   privacy: '本地识别在 DSH 主机上运行。不会自动发送消息，切换会话或刷新前请先插入草稿。', edited: '已编辑',
   listen: '停顿后开始识别。说完点「停止」。', pending: '正在识别…',
-  qwenWait: '千问正在 DSH 主机上识别。首次或闲置后加载模型可能较慢。',
-  qwenRetry: '可在上方切换到 SenseVoice，再点该句的「重识别」，不用重录。',
   review: '点文字可修改，重识别只处理这一句。', phrase: '第 {n} 句',
   play: '回听', stopPlay: '停止播放', playbackFailed: '无法播放，请检查音频输出。',
   retry: '重识别', remove: '删除', previous: '恢复上一版', original: '用原文',
@@ -24,7 +22,7 @@ export const zh = {
   missingService: '请在「插件」中启用 DSH 的「语音输入」，然后刷新引擎。',
   missingProvider: '找不到所选引擎。请刷新或选择其他引擎。',
   prepare: '本地模型尚未就绪。请在「语音输入」中准备模型，完成后刷新引擎。',
-  silent: '没听到清晰语音。请靠近麦克风再试。', quiet: '音量偏低，请检查麦克风。',
+  silent: '没听到清晰语音。请靠近麦克风再试。', quiet: '暂未检测到语音。请靠近麦克风说话，连续 30 秒无语音将自动停止。',
   idle: '已静音 30 秒，录音已停止。', limit: '本次录音已达上限，请先插入草稿。',
   disconnected: '麦克风已断开，已有内容仍可校对。', hidden: '窗口失去焦点，录音已停止。回到当前窗口后可重新开始。',
   denied: '请允许 DSH 或浏览器使用麦克风，然后重试。', noMic: '未找到麦克风，请检查输入设备。',
@@ -42,7 +40,7 @@ export const zh = {
   volume: '麦克风音量', processing: '正在处理语音',
 }
 export const en = {
-  title: 'MixVoice dictation', short: 'Dictate', toggle: 'MixVoice: start or stop dictation',
+  title: 'MixVoice dictation', short: 'Dictate', toggle: 'MixVoice: start or stop Chinese and English dictation', cancelPreferences: 'Cancel preference changes',
   start: 'Start dictation', more: 'Record more', stop: 'Stop', open: 'Chinese and English options and glossary', close: 'Close dictation',
   cancel: 'Cancel', insert: 'Insert into draft', here: 'Insert at current cursor', lock: 'The composer is busy. Insert when it is editable.',
   changed: 'The draft changed. Place the cursor again, then insert. Nothing will be sent.',
@@ -51,8 +49,6 @@ export const en = {
   remaining: 'Phrases left: {n}', cancelPending: 'Cancel pending, keep audio', cancelled: 'Cancelled. Play, retry or type this phrase.',
   privacy: 'Local runs on the DSH host. No automatic sending. Insert before switching sessions or reloading.', edited: 'Edited',
   pending: 'Transcribing…', review: 'Edit any phrase or retry just that audio.', phrase: 'Phrase {n}',
-  qwenWait: 'Qwen is transcribing on the DSH host. The first phrase after startup or idle may take longer.',
-  qwenRetry: 'Switch to SenseVoice above and retry the phrase without recording again.',
   play: 'Play', stopPlay: 'Stop playback', playbackFailed: 'Playback failed. Check your output device.',
   retry: 'Retry', remove: 'Delete', previous: 'Restore previous', original: 'Use original',
   compare: 'Compare ZH/EN', hide: 'Hide comparison', compareHint: 'On host · Choose a result to replace this phrase. You can restore the previous text.',
@@ -65,7 +61,7 @@ export const en = {
   missingService: 'Enable Voice input in DSH Plugins, then refresh recognizers.',
   missingProvider: 'Recognizer not found. Refresh or select a different one.',
   prepare: 'Prepare the local model in Voice input, then refresh recognizers.',
-  silent: 'No clear speech. Move closer to the microphone and try again.', quiet: 'Input is very quiet. Check your microphone.',
+  silent: 'No clear speech. Move closer to the microphone and try again.', quiet: 'No speech detected. Try moving closer. Recording stops after 30 seconds of silence.',
   idle: 'Stopped after 30 seconds of silence.', limit: 'Recording limit reached. Insert the draft before starting again.',
   disconnected: 'Microphone disconnected. You can still review the captured phrases.', hidden: 'Recording stopped when the window lost focus. Return here to start again.',
   denied: 'Allow microphone access for DSH or your browser, then retry.', noMic: 'No microphone found. Check the input device.',

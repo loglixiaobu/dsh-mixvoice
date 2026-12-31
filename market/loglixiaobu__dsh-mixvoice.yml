@@ -2,6 +2,6 @@ url: https://github.com/loglixiaobu/dsh-mixvoice
 name: loglixiaobu/dsh-mixvoice
 category: voice
 description:
-  en: Dictate Chinese and English with DSH Voice input. Review phrases with a glossary and local language hints. Optional Qwen3-ASR 1.7B on Windows x64.
-  zh: 借助 DSH 语音输入进行中英听写，逐句回听、比对、应用个人词表并插入草稿。Windows x64 可选装本地千问 Qwen3-ASR 1.7B。
-tarball: https://github.com/loglixiaobu/dsh-mixvoice/releases/download/v0.2.0/dsh-mixvoice-0.2.0.tgz
+  en: Dictate Chinese and English with local SenseVoice in DSH Voice input. Replay phrases, compare readings and apply a glossary. No dedicated GPU required.
+  zh: 复用 DSH 语音输入的本地 SenseVoice，无需独显即可中英混说。支持轻声增强、逐句回听、中英比对和个人词表。
+tarball: https://github.com/loglixiaobu/dsh-mixvoice/releases/download/v0.3.0/dsh-mixvoice-0.3.0.tgz

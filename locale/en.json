@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "MixVoice dictation",
-    "description": "Dictate Chinese and English by the composer. Pause for captions, replay a phrase, compare local readings and insert into the draft without sending. Requires DSH Voice input. On Windows x64 hosts, optionally install Qwen3-ASR 1.7B (~2.6 GB) per the README. MixVoice prefers it when installed, otherwise local SenseVoice. No automatic cloud fallback. The glossary stays in this browser. Discarding a take or disabling the plugin clears uninserted content."
+    "description": "Prepare local SenseVoice in DSH Voice input, then click Dictate beside the composer. Mix Chinese and English, pause for captions, replay or compare a phrase, and insert without sending. No dedicated GPU or extra recognizer needed. Runs on the DSH host by default, with no automatic cloud fallback. Your glossary stays in this browser. Discarding a take or disabling the plugin clears uninserted content."
   }
 }

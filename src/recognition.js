@@ -1,7 +1,6 @@
-import { encodeAudio, phraseLimit } from './audio.js'
+import { encodeAudio, liftQuiet, phraseLimit } from './audio.js'
 
 export const LOCAL = 'sensevoice-local'
-export const QWEN = 'mixvoice-qwen3-asr'
 export const DEFAULTS = Object.freeze({ language: 'auto', pauseMs: 680, smart: true, paragraphs: false, glossary: '' })
 
 export function optionsFrom(data) {
@@ -23,13 +22,6 @@ export function providerIssue(catalog, id) {
   const limit = phraseLimit(catalog)
   if (!Number.isSafeInteger(limit) || limit < 50) return 'invalid-audio'
   return ''
-}
-
-// Pick a local starting point only. A user-selected recognizer or an existing
-// take stays pinned even when the registry changes during a reconnect.
-export function defaultLocal(catalog) {
-  const qwen = catalog?.providers.find(p => p.id === QWEN)
-  return qwen?.location === 'host-local' && !providerIssue(catalog, QWEN) ? QWEN : LOCAL
 }
 
 // Never inherit DSH's automatic provider. Cloud consent is in memory, per take.
@@ -57,8 +49,9 @@ export async function recognize(api, samples, plan, signal) {
   const provider = current.providers.find(p => p.id === plan.providerId)
   if (provider.location !== plan.location || !provider.languages.includes(plan.language)) throw new Error('missingProvider')
   if (samples.length * 2 + 44 > current.maxAudioBytes || samples.length > 16000 * current.maxDurationSeconds) throw new Error('invalid-audio')
+  const input = plan.location === 'host-local' && plan.providerId === LOCAL ? liftQuiet(samples) : samples
   const response = await api.transcribe({
-    audioBase64: encodeAudio(samples), providerId: plan.providerId, language: plan.language,
+    audioBase64: encodeAudio(input), providerId: plan.providerId, language: plan.language,
   }, signal)
   signal.throwIfAborted()
   if (!response.ok) throw response.error

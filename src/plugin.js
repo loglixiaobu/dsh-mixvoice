@@ -1,6 +1,6 @@
 import { createViews } from './view.js'
 import { controller, isLive } from './controller.js'
-import { defaultLocal, providerIssue } from './recognition.js'
+import { LOCAL, providerIssue } from './recognition.js'
 import { NS, en, zh } from './locale.js'
 
 // The shipped Voice input bundle owns this optional Remote (including its auth,
@@ -18,9 +18,9 @@ function speechApi(ctx, hints) {
       const response = await remote().catalog()
       signal.throwIfAborted()
       if (!response.ok) throw new Error('service-unavailable')
-      const catalog = response.value, id = defaultLocal(catalog)
-      hints.update({ engine: catalog.providers.find(p => p.id === id)?.name ?? '', issue: providerIssue(catalog, id) })
-      return response.value
+      const catalog = response.value
+      hints.update({ engine: catalog.providers.find(p => p.id === LOCAL)?.name ?? '', issue: providerIssue(catalog, LOCAL) })
+      return catalog
     },
     transcribe(request, signal) { return remote().transcribe(request, signal) },
   }

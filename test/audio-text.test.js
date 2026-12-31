@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { RATE, wave, encodeAudio, resampler, segmenter, phraseLimit } from '../src/audio.js'
+import { RATE, wave, encodeAudio, liftQuiet, resampler, segmenter, phraseLimit } from '../src/audio.js'
 import { formatter, readRules, joinPhrases } from '../src/text.js'
 import { micError } from '../src/microphone.js'
 
@@ -47,6 +47,82 @@ test('silence and short clicks do not produce billable requests', () => {
   assert.equal(output.length, 0)
 })
 
+test('quiet gain is bounded, preserves pauses and never alters stored audio', () => {
+  const quiet = Float32Array.of(0, -0.02, 0.01, 0)
+  const lifted = liftQuiet(quiet)
+  assert.deepEqual(lifted, Float32Array.of(0, -0.2, 0.1, 0))
+  assert.deepEqual(quiet, Float32Array.of(0, -0.02, 0.01, 0))
+  const faint = Float32Array.of(0.0001)
+  assert.equal(liftQuiet(faint)[0], faint[0] * 32)
+  for (const samples of [Float32Array.of(0, 0), Float32Array.of(0.2, -0.6)]) assert.equal(liftQuiet(samples), samples)
+})
+
+function fluctuating(push, frames, level, variation = 0.6) {
+  let meter
+  for (let i = 0; i < frames; i++) meter = push(1, level * (1 + variation * Math.sin(i * 0.86)))
+  return meter
+}
+
+test('local segmenter recovers low levels, preserves quiet onsets across a key tap and emits once', () => {
+  const { push, cutter, output } = collect()
+  push(30)
+  fluctuating(push, 30, 0.002)
+  push(1, 0.4)
+  fluctuating(push, 20, 0.002)
+  push(34); cutter.finish()
+  assert.equal(output.length, 1)
+  assert.equal(output[0].length, (14 + 30 + 1 + 20 + 34) * 320)
+  assert.equal(output[0][14 * 320], Math.fround(0.002))
+})
+
+test('a steady fan alone never produces a phrase; speech above it still works', () => {
+  for (const level of [0.0008, 0.003, 0.009, 0.017]) {
+    const { push, output, cutter } = collect()
+    assert.ok(fluctuating(push, 1600, level, 0.05).idleMs >= 30000)
+    assert.equal(output.length, 0)
+    fluctuating(push, 50, 0.09)
+    fluctuating(push, 80, level, 0.05)
+    assert.equal(output.length, 1)
+    cutter.finish()
+    assert.equal(output.length, 1)
+  }
+})
+
+test('a fan starting mid-take does not extend a phrase indefinitely', () => {
+  for (const voice of [0.002, 0.12]) {
+    const { push, output, cutter } = collect()
+    fluctuating(push, 80, voice)
+    const { idleMs } = fluctuating(push, 100, 0.006, 0.05)
+    assert.ok(idleMs >= 1600)
+    assert.equal(output.length, 1)
+    assert.ok(output[0].length < 3 * RATE)
+    cutter.finish()
+    assert.equal(output.length, 1)
+  }
+})
+
+test('stop right after a fan-induced pause does not submit an extra noise clip', () => {
+  const { push, output, cutter } = collect()
+  push(40, 0.1)
+  fluctuating(push, 50, 0.006, 0.05)
+  assert.equal(output.length, 1)
+  cutter.finish()
+  assert.equal(output.length, 1)
+})
+
+test('normal onset realigns after a short quiet lead; other providers keep the original gate', () => {
+  const runs = [true, false].map(local => {
+    const out = []
+    const cut = segmenter({ limit: 900, pauseMs: 680, local, emit: x => out.push(x) })
+    const push = (n, v = 0) => cut.push(new Float32Array(320 * n).fill(v))
+    push(20); fluctuating(push, 20, 0.0015); push(30, 0.1); push(40)
+    fluctuating(push, 15, 0.0015); push(40); cut.finish()
+    return out
+  })
+  assert.deepEqual(runs[0][0], runs[1][0])
+  assert.deepEqual(runs.map(out => out.length), [2, 1])
+})
+
 test('a short pause joins words, a long pause flushes, stop captures residual audio once', () => {
   const { push, cutter, output } = collect()
   push(80); push(10, 0.2); push(15); push(10, 0.05); push(33)
@@ -89,6 +165,18 @@ test('personal terms are literal, longest-first, non-cascading, and override def
   assert.equal(readRules('a => b => c').error, 1)
   assert.equal(readRules('x'.repeat(81)).error, 1)
   assert.equal(readRules('a\n'.repeat(129)).error, 129)
+})
+
+test('technical spelling respects context, boundaries and common English phrases', () => {
+  const clean = formatter()
+  assert.equal(clean('让d s h调用A P I读取J S O N。'), '让 DSH 调用 API 读取 JSON。')
+  assert.equal(clean('用excel打开c s v，启动viual studio code和lininux。'), '用 Excel 打开 CSV，启动 Visual Studio Code 和 Linux。')
+  assert.equal(clean('Review the poll request on git hub, then update the Read me.'), 'Review the pull request on GitHub, then update the README.')
+  assert.equal(clean('Read me the GitHub issue. A poll request was sent.'), 'Read me the GitHub issue. A poll request was sent.')
+  assert.equal(clean('They excel at swimming. Please zoom in. AP CV deeps cloud code code X'), 'They excel at swimming. Please zoom in. AP CV deeps cloud code code X')
+  assert.equal(clean('`viual studio code` /repo/lininux github_user'), '`viual studio code` /repo/lininux github_user')
+  assert.equal(formatter('poll request => 调查请求')('GitHub poll request'), 'GitHub 调查请求')
+  assert.equal(formatter('', false)('GitHub poll request, c s v'), 'GitHub poll request, c s v')
 })
 
 test('phrase joins preserve English words, Chinese punctuation and optional paragraphs', () => {

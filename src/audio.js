@@ -26,6 +26,19 @@ export function encodeAudio(samples) {
   return btoa(s)
 }
 
+// A single gain for the whole phrase preserves consonants and pauses. Apply it
+// to the local decoder's input only, never to playback or to a later cloud retry.
+export function liftQuiet(samples) {
+  let peak = 0
+  for (let i = 0; i < samples.length; i++) {
+    peak = Math.max(peak, Math.abs(samples[i]))
+    if (peak >= 0.1) return samples
+  }
+  if (!peak) return samples
+  const gain = Math.min(32, 0.2 / peak)
+  return samples.map(x => x * gain)
+}
+
 // Native Web Audio resampling is preferred. Carry fractional sample weights across
 // callbacks on browsers that only support a device-rate AudioContext.
 export function resampler(sampleRate) {
@@ -57,15 +70,52 @@ export function phraseLimit(catalog) {
   return Math.floor(Math.min(18 * RATE, catalog.maxDurationSeconds * RATE, (catalog.maxAudioBytes - 44) / 2) / FRAME)
 }
 
-export function segmenter({ limit, pauseMs, emit }) {
+// Two inexpensive energy gates share one frame buffer. The sensitive one can
+// recover quiet speech; the ordinary one keeps the previous onset and pause
+// boundaries on normal microphones. Neither runs another recognition pass.
+function energyGate(sensitive) {
+  let noise = sensitive ? 0.0002 : 0.0015
+  const gate = {
+    voiced: 0, quiet: 0, start: 0,
+    reset() { gate.voiced = gate.quiet = 0 },
+    take(rms, index, hum) {
+      // Learn a steady onset before it can keep a whole take alive. Never
+      // throw out an established phrase when the background becomes steady.
+      if (hum && gate.voiced < 12) {
+        noise = rms
+        gate.voiced = 0
+      }
+      const threshold = Math.max(sensitive ? 0.00055 : 0.004, Math.min(0.022, noise * 3))
+      // If a fan starts mid-phrase, count the stable tail as a pause, but
+      // keep the words already captured and don't raise their noise floor.
+      if (!hum && rms > threshold) {
+        if (!gate.voiced) gate.start = index
+        gate.voiced++; gate.quiet = 0
+      } else {
+        if (!gate.voiced) noise += (rms - noise) * (sensitive && rms < noise ? 0.25 : 0.04)
+        gate.quiet++
+        if (gate.voiced < 3 && gate.quiet >= 8) gate.voiced = 0
+      }
+    },
+  }
+  return gate
+}
+
+export function segmenter({ limit, pauseMs, emit, local = true }) {
   if (!Number.isSafeInteger(limit) || limit < 50) throw new Error('invalid-audio')
   const hang = Math.round(pauseMs / 20)
   const retained = Math.min(14, Math.floor(limit / 4))
-  let frames = [], voiced = 0, quiet = 0, noise = 0.0015, rms = 0, idle = 0
+  const regular = energyGate(false), soft = local ? energyGate(true) : null
+  const recent = new Float32Array(12)
+  let cursor = 0, loud = false
+  let gate = soft ?? regular, frames = [], rms = 0, idle = 0, index = 0
   let pending = new Float32Array(FRAME), offset = 0
   function flush() {
-    const chunk = frames, keep = voiced >= 3
-    frames = []; voiced = 0; quiet = 0
+    const chunk = frames, keep = gate.voiced >= 3
+    frames = []; regular.reset(); soft?.reset(); gate = soft ?? regular
+    // Ambient sound continues across phrase boundaries. Relearning the same fan
+    // here would reset the idle timer and could enqueue noise on an early Stop.
+    loud = false
     if (!keep) return
     const audio = new Float32Array(chunk.length * FRAME)
     chunk.forEach((f, i) => audio.set(f, i * FRAME))
@@ -75,28 +125,49 @@ export function segmenter({ limit, pauseMs, emit }) {
     let power = 0
     for (const v of frame) power += v * v
     rms = Math.sqrt(power / FRAME)
-    const active = rms > Math.max(0.004, Math.min(0.022, noise * 3))
-    if (!active && !voiced) noise = 0.96 * noise + 0.04 * rms
-    frames.push(frame)
-    if (active) {
-      voiced++; quiet = 0; idle = 0
-    } else {
-      quiet++; idle++
-      if (voiced < 3 && quiet >= 8) voiced = 0
-      if (!voiced && frames.length > retained) frames.splice(0, frames.length - retained)
+    let hum = false
+    if (local) {
+      recent[cursor++ % recent.length] = rms
+      hum = rms > 0 && rms < 0.02 && cursor >= recent.length && Math.min(...recent) * 1.35 > Math.max(...recent)
+    }
+    regular.take(rms, index, hum)
+    if (gate === soft) {
+      soft.take(rms, index, hum)
+      if (!regular.voiced) loud = false
+      else if (rms >= 0.014 && !regular.quiet) loud = true
+      // One bump or key press isn't sufficient to replace a quiet phrase.
+      if (loud && regular.voiced >= 3) {
+        // Only realign a provisional start. Never truncate an established phrase.
+        if (frames.length <= retained + 35) {
+          const extra = frames.length - (index - regular.start) - retained
+          if (extra > 0) frames.splice(0, extra)
+        }
+        gate = regular
+      }
+    }
+    index++; frames.push(frame)
+    const { voiced, quiet } = gate
+    idle = quiet ? idle + 1 : 0
+    if (!voiced) {
+      if (frames.length > retained) frames.splice(0, frames.length - retained)
+      gate = soft ?? regular
     }
     // Prefer a brief lull near the cap over a hard cut inside the next word.
     if (frames.length >= limit || (voiced && (quiet >= hang || (frames.length >= 0.85 * limit && quiet >= 6)))) flush()
   }
   return {
     push(input) {
+      let peak = 0
       for (let i = 0; i < input.length;) {
         const n = Math.min(FRAME - offset, input.length - i)
         pending.set(input.subarray(i, i + n), offset)
         offset += n; i += n
-        if (offset === FRAME) { take(pending); pending = new Float32Array(FRAME); offset = 0 }
+        if (offset === FRAME) {
+          take(pending); peak = Math.max(peak, rms)
+          pending = new Float32Array(FRAME); offset = 0
+        }
       }
-      return { level: Math.min(1, rms * 12), idleMs: idle * 20 }
+      return { level: Math.min(1, Math.sqrt(peak * 12)), idleMs: idle * 20 }
     },
     finish() { if (offset) { take(pending); offset = 0 }; flush() },
   }

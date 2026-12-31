@@ -35,6 +35,19 @@ test('only audio, explicit local provider and language cross the speech boundary
   assert.equal(await recognize(api, samples, planFor(catalog, LOCAL, 'zh'), signal), '你好')
 })
 
+test('quiet lift applies only to SenseVoice; another engine and a cloud retry receive unmodified audio', async () => {
+  const other = { ...local, id: 'other-host' }
+  const all = { ...catalog, providers: [local, other, cloud] }
+  const quiet = new Float32Array(16000).fill(0.002), peaks = []
+  const api = { catalog: async () => all, async transcribe({ audioBase64 }) {
+    peaks.push(Buffer.from(audioBase64, 'base64').readInt16LE(44))
+    return { ok: true, value: { text: 'Hi' } }
+  } }
+  for (const id of [LOCAL, other.id, cloud.id]) await recognize(api, quiet, planFor(all, id, 'auto', cloud.id), signal)
+  assert.deepEqual(peaks, [2097, 66, 66])
+  assert.equal(quiet[0], Math.fround(0.002))
+})
+
 test('changed provider identity, changed limits and cancellation all stop before audio transfer', async () => {
   let calls = 0
   const plan = planFor(catalog, LOCAL, 'zh')

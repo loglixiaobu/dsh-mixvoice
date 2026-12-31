@@ -1,6 +1,6 @@
 import { RATE, phraseLimit, segmenter } from './audio.js'
 import { readRules, formatter, joinPhrases } from './text.js'
-import { LOCAL, QWEN, defaultLocal, optionsFrom, providerIssue, planFor, failure, recognize, recognitionQueue } from './recognition.js'
+import { LOCAL, optionsFrom, providerIssue, planFor, failure, recognize, recognitionQueue } from './recognition.js'
 import { microphone, micError } from './microphone.js'
 
 export const TAKE_SECONDS = 300
@@ -13,7 +13,7 @@ export function preferences() {
 }
 
 const initial = () => ({
-  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, picked: false, consent: '',
+  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, consent: '',
   settings: false, changed: false, elapsed: 0, level: 0, asking: false, loading: false,
 })
 export const isLive = phase => ['checking', 'starting', 'recording'].includes(phase)
@@ -22,13 +22,6 @@ export const isLive = phase => ['checking', 'starting', 'recording'].includes(ph
 export function canCompare(catalog, id) {
   const engine = catalog?.providers.find(p => p.id === id)
   return engine?.location === 'host-local' && ['zh', 'en'].every(lang => engine.languages.includes(lang))
-}
-
-export function suggestSenseVoice({ phase, loading, catalog, providerId, rows }) {
-  return phase === 'review' && !loading && providerId === QWEN && !rows.some(row => row.busy)
-    && catalog?.providers.some(p => p.id === LOCAL && p.location === 'host-local') && !providerIssue(catalog, LOCAL)
-    && rows.some(row => row.failedChoice?.providerId === QWEN && row.failedChoice.location === 'host-local'
-      && ['failed', 'service-unavailable', 'timeout'].includes(row.error))
 }
 
 export function controller(api, capture = microphone, prefs = preferences(), foreground = () => !document.hidden && document.hasFocus()) {
@@ -42,10 +35,8 @@ export function controller(api, capture = microphone, prefs = preferences(), for
   const find = id => state.rows.find(row => row.id === id)
   const update = (id, change) => patch({ rows: state.rows.map(row => row.id === id ? { ...row, ...change } : row) })
   const plan = () => planFor(state.catalog, state.providerId, state.prefs.language, state.consent)
-  function setCatalog(catalog) {
-    const providerId = state.picked || state.rows.length ? state.providerId : defaultLocal(catalog)
-    patch({ catalog, providerId, loading: false })
-  }
+  // Refreshing the catalog must never change a user's explicit choice.
+  function setCatalog(catalog) { patch({ catalog, loading: false }) }
   function enqueue(row, choice, compare = false) {
     queue ??= recognitionQueue((task, signal) => recognize(api, task.samples, task.choice, signal), ({ id, choice, compare }, result) => {
       const current = find(id)
@@ -55,11 +46,11 @@ export function controller(api, capture = microphone, prefs = preferences(), for
           choice, ...result, text: result.error ? '' : normalize(result.raw),
         } : option)
         update(id, { alternatives, busy: alternatives.some(option => option.pending) })
-      } else if (result.error) update(id, { busy: false, error: result.error, failedChoice: choice })
+      } else if (result.error) update(id, { busy: false, error: result.error })
       else {
         const text = normalize(result.raw)
         const previous = current.text && current.text !== text ? current.text : current.previous
-        update(id, { busy: false, error: '', failedChoice: null, raw: result.raw, text, edited: false, previous, choice })
+        update(id, { busy: false, error: '', raw: result.raw, text, edited: false, previous, choice })
       }
     })
     queue.add({ id: row.id, samples: row.samples, choice, compare })
@@ -88,6 +79,10 @@ export function controller(api, capture = microphone, prefs = preferences(), for
   }
   function stop(note = '') {
     if (!isLive(state.phase)) return
+    if (!note && state.phase === 'checking' && !state.catalog && !state.rows.length) {
+      discard()
+      return
+    }
     const recorded = state.phase === 'recording'
     release()
     if (recorded) cutter?.finish()
@@ -142,9 +137,10 @@ export function controller(api, capture = microphone, prefs = preferences(), for
       return
     }
     if (!foreground()) { stop('hidden'); return }
-    let count = 0, last = 0, lastSound = 0
+    let count = 0, last = 0
     beforeRecording = state.rows.length
-    cutter = segmenter({ limit: phraseLimit(state.catalog), pauseMs: state.prefs.pauseMs, emit(samples) {
+    const local = choice.location === 'host-local' && choice.providerId === LOCAL
+    cutter = segmenter({ limit: phraseLimit(state.catalog), pauseMs: state.prefs.pauseMs, local, emit(samples) {
       if (state.rows.length >= ROW_LIMIT) return
       const row = { id: ++nextId, samples, busy: true, text: '', raw: '', choice, error: '', edited: false }
       patch({ rows: [...state.rows, row] })
@@ -156,10 +152,9 @@ export function controller(api, capture = microphone, prefs = preferences(), for
       if (!foreground()) { stop('hidden'); return }
       count += data.length
       const { level, idleMs } = cutter.push(data)
-      if (level > 0.045) lastSound = count
       if (count - last >= RATE / 12) {
         last = count
-        patch({ level, elapsed: Math.floor(count / RATE), note: count - lastSound > RATE * 4 ? 'quiet' : '' })
+        patch({ level, elapsed: Math.floor(count / RATE), note: idleMs >= 4000 ? 'quiet' : '' })
       }
       if (idleMs >= 30000) stop('idle')
       else if (count >= RATE * TAKE_SECONDS || state.rows.length >= ROW_LIMIT) stop('limit')
@@ -204,7 +199,7 @@ export function controller(api, capture = microphone, prefs = preferences(), for
     const option = row?.alternatives?.find(item => item.choice.language === language)
     if (state.phase !== 'review' || row?.busy || !option?.text) return
     const { text, choice, raw } = option
-    update(id, { text, choice, raw, error: '', failedChoice: null, edited: false, previous: row.text || row.previous, alternatives: null })
+    update(id, { text, choice, raw, error: '', edited: false, previous: row.text || row.previous, alternatives: null })
   }
   function save(values) {
     const prefs = optionsFrom(values)
@@ -236,12 +231,17 @@ export function controller(api, capture = microphone, prefs = preferences(), for
     start, stop, retry, compare, choose, show, refresh, save, insert, discard, cancelPending,
     hideComparison(id) { if (!find(id)?.busy) update(id, { alternatives: null }) },
     toggle(actions) { if (isLive(state.phase)) stop(); else if (!state.settings) void start(actions) },
-    close() { if (state.rows.length || isLive(state.phase)) { stop(); patch({ asking: true }) } else discard() },
+    close() {
+      if (state.settings) return
+      stop()
+      if (state.rows.length) patch({ asking: true })
+      else discard()
+    },
     keep() { patch({ asking: false }) },
     settings(settings) { patch({ settings }) },
     provider(providerId) {
       if (isLive(state.phase) || state.loading || state.rows.some(row => row.busy)) return
-      patch({ providerId, picked: true, consent: '', note: '',
+      patch({ providerId, consent: '', note: '',
         rows: state.rows.map(row => row.alternatives ? { ...row, alternatives: null } : row) })
     },
     confirmCloud(allow) { patch({ consent: allow ? state.providerId : '', note: '' }) },

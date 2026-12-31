@@ -1,7 +1,7 @@
 import { RATE } from './audio.js'
-import { isLive, ROW_LIMIT, canCompare, suggestSenseVoice } from './controller.js'
+import { isLive, ROW_LIMIT, canCompare } from './controller.js'
 import { joinPhrases, readRules } from './text.js'
-import { LOCAL, QWEN } from './recognition.js'
+import { LOCAL } from './recognition.js'
 import { css } from './style.js'
 
 export function createViews(React) {
@@ -43,6 +43,7 @@ export function createViews(React) {
           disabled: !live && (locked || state.settings || state.asking || waiting),
         }),
       !live && button(icon('down', 13), () => open ? model.close() : model.show(inputActions), '', {
+        disabled: state.settings || state.asking,
         title: t(open ? 'close' : 'open'), 'aria-label': t(open ? 'close' : 'open'), 'aria-expanded': open, onMouseDown: preserve,
       }))
   }
@@ -65,8 +66,7 @@ export function createViews(React) {
   function Phrase({ t, model, row, index, live, playing, play, allowRetry, allowCompare }) {
     const [deleting, ask] = useState(false)
     const label = t('phrase', { n: index + 1 })
-    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === QWEN ? 'Qwen3-ASR'
-      : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
+    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
     return h('div', { className: 'mxv-row' },
       row.busy && !row.text ? small(t('pending')) : h('textarea', {
         'aria-label': label, rows: Math.max(1, Math.min(4, Math.ceil(row.text.length / 46))),
@@ -135,17 +135,16 @@ export function createViews(React) {
     const providers = catalog?.providers ?? []
     const provider = providers.find(p => p.id === providerId)
     const cloud = provider?.location === 'cloud'
-    const qwen = providerId === QWEN && provider?.location === 'host-local'
     const issue = model.issue(), warning = note || issue
     const allow = !!provider && !issue && (!cloud || consent === providerId) && !state.loading
     const allowCompare = allow && canCompare(catalog, providerId)
     const choices = providers.map(p => [p.id, `${t(p.location === 'cloud' ? 'cloud' : 'local')} · ${p.name}`])
-    if (!provider) choices.unshift([providerId, providerId])
+    if (!provider) choices.unshift([providerId, providerId === LOCAL ? 'SenseVoice' : t('provider')])
     const hint = provider && !provider.languages.includes(prefs.language)
     const checking = state.loading || phase === 'checking'
     const processing = busy || checking || phase === 'starting'
     const message = checking ? 'checking' : phase === 'starting' ? 'starting'
-      : warning ? '' : phase === 'recording' ? 'listen' : locked ? 'lock' : !rows.length ? 'ready' : ''
+      : warning ? '' : phase === 'recording' ? 'listen' : locked ? 'lock' : !rows.length && allow ? 'ready' : ''
     return h(React.Fragment, null,
       h('div', { className: 'mxv-bar' },
         select(t('provider'), providerId, choices, model.provider, live || busy || checking),
@@ -155,8 +154,6 @@ export function createViews(React) {
       cloud && check(t('cloudConfirm'), consent === providerId, model.confirmCloud, live || busy || checking),
       hint && small(t('autoOnly')),
       processing && h('progress', { 'aria-label': t('processing') }),
-      qwen && busy && small(t('qwenWait')),
-      suggestSenseVoice(state) && small(t('qwenRetry')),
       message && h('div', { role: 'status' }, t(message)),
       !checking && warning && h('div', { role: 'status', className: 'mxv-bar' },
         h('span', null, t(warning)),
@@ -184,6 +181,7 @@ export function createViews(React) {
     const locked = useInput(s => s.phase !== 'plain')
     if (state.phase === 'closed') return null
     const recording = state.phase === 'recording'
+    const closeLabel = t(state.settings ? 'cancelPreferences' : 'close')
     return h('section', { className: 'mxv', 'aria-label': t('title') },
       h('div', { className: 'mxv-bar' }, icon('wave', 18),
         h('strong', null, t(recording ? 'recording' : state.settings ? 'preferences' : 'title')),
@@ -191,7 +189,7 @@ export function createViews(React) {
         recording && h('span', { className: 'mxv-meter', role: 'meter', 'aria-valuenow': Math.round(100 * state.level), 'aria-label': t('volume') },
           [0.35, 0.75, 1, 0.6, 0.9, 0.5, 0.35].map((x, key) => h('i', { key, style: { height: 3 + 15 * Math.min(1, state.level * x * 1.8) } }))),
         h('div', { className: 'mxv-space' }),
-        !state.asking && button(icon('close'), () => state.settings ? model.settings(false) : model.close(), '', { title: t('close'), 'aria-label': t('close') })),
+        !state.asking && button(icon('close'), () => state.settings ? model.settings(false) : model.close(), '', { title: closeLabel, 'aria-label': closeLabel })),
       state.asking ? h('div', { className: 'mxv-bar', role: 'alert' }, t('confirmClose'), button(t('keep'), model.keep, 'mxv-primary'),
         button(t('discard'), model.discard, 'mxv-danger')) : state.settings ? h(Preferences, { model, t, prefs: state.prefs }) :
         h(Review, { model, t, inputActions, state, locked, setup }))
