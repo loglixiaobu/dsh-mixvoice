@@ -4,13 +4,26 @@
 
 在 DeepSeek Harness 输入框旁边听写。比如说「请用 Python 读取这个 CSV 文件，然后把结果上传到 GitHub」，如果只有 `CSV` 被听成了 `CV`，不用从头再说。停下后，在那一句点 **中英比对**，听一遍原声，选对的候选或直接改字，最后再插入草稿。
 
-MixVoice 是独立的听写与校对插件，**不是新的语音模型**。它自己负责录音、分句、识别排队、术语整理和草稿保护，识别使用 DSH「语音输入」提供的服务。默认选主机本地的 SenseVoice，不跟随全局的自动选择，也不修改全局设置。
+**0.2.0 支持本地千问 Qwen3-ASR 1.7B**，适合英文和中英混说。新听写优先用已安装的千问，未安装时选本地 SenseVoice。MixVoice 通过 DSH「语音输入」注册和调用识别引擎，不修改 DSH 全局设置，不会自动切到云端。
 
 ## 安装
 
-1. 使用支持 `^0.4.0-rc.2` 的 DSH。已在 Windows 桌面版 `0.4.0-rc.2` 检查入口。到 **插件 → 语音输入** 启用原有服务，并先准备本地 SenseVoice 模型。准备模型可能需要下载；不要禁用这个依赖。
-2. 下载本仓库的源码 ZIP 并解压，或克隆仓库。在 DSH 的 **插件 → 添加插件** 中选择包含 `package.json` 和 `cordis.patch.yml` 的目录。已含编译好的客户端，无需运行安装脚本。若按本地目录链接安装，请保留该目录。
-3. 在会话输入框旁找到带波形的 **听写**，而不是原有的麦克风。点旁边的下拉箭头可以先检查引擎、语言和词表，不会打开麦克风。
+1. 使用 DSH `^0.4.0-rc.2`（在 Windows 桌面版 `0.4.0-rc.2` 验证）。到 **插件 → 语音输入** 启用原有服务。想用轻量引擎或备选引擎，就在那里准备 SenseVoice；仅用千问不需要先下载 SenseVoice。
+2. 从 [Releases](https://github.com/loglixiaobu/dsh-mixvoice/releases) 下载并解压插件包或源码 ZIP，也可克隆仓库。在 DSH 的 **插件 → 添加插件** 中选择包含 `package.json` 和 `cordis.patch.yml` 的目录。已含编译好的客户端，不会自动下载模型。若链接本地目录安装，请保留该目录。
+3. 在会话输入框旁找到带波形的 **听写**，而不是原有的麦克风。下拉箭头可以检查引擎、语言和词表，不会打开麦克风。
+
+### 可选：安装千问（Windows x64 主机）
+
+在**运行 DSH 的电脑**上安装 Node.js 22.14+ 或 24，确认系统有 `curl.exe`、`tar.exe`，建议预留 4 GB 磁盘空间。在解压后的插件目录打开终端，运行：
+
+```sh
+node scripts/setup-qwen.js
+```
+
+- 仅这一步会下载约 2.6 GB 的 [Qwen3-ASR 1.7B Q8_0 和音频投影模型](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/tree/3b2c29585c2180452ccb14d3b6b58127f352400d) 及 [llama.cpp b13844 Vulkan](https://github.com/ggml-org/llama.cpp/releases/tag/b13844)。版本和 SHA-256 固定在 [资源清单](host/assets.js) 中。下载物不随插件分发，适用各自的许可。网络中断可重跑，脚本校验并复用已完成的文件，不覆盖校验失败的旧文件。
+- 默认放在 `%USERPROFILE%\.mixvoice\models`，跨版本复用。若要放到插件所在盘，改用 `node scripts/setup-qwen.js --local`，写入插件目录下优先查找的 `.models`。更新或删除该目录前注意保留需要的模型。
+- 先插入未保存的听写，再停用并重新启用 **MixVoice**，或重启 DSH。在 **听写 ▾ → 识别引擎** 确认显示「主机本地 · Qwen3-ASR 1.7B」。升级自 0.1.0 时也需要重新加载插件；只刷新引擎列表不会加载新代码。
+- 第一句才校验并启动模型。优先使用 Vulkan 独显，空闲约 3 分钟后释放；再次使用需要重新加载。不同显卡、驱动和内存会影响速度及可用性。若设备不兼容或超时，停止录音、等队列结束或取消剩余识别，选已就绪的 **SenseVoice**，再点该句的 **重识别**。不会偷偷换引擎重传录音。
 
 ## 第一次使用
 
@@ -35,14 +48,16 @@ PyTorch
 ### 隐私和故障排查
 
 - **主机本地**指运行 DSH 的机器。使用远程 DSH 时，音频会从浏览器传到该主机。只有选定云端并明确勾选后，才允许下一次录音的各个片段或一次单句重试发给该服务，可能收费。取消不能撤回已经发出的请求。引擎不可用时不自动转云端。
-- 插件不保存录音文件和转写历史，不读取密钥，不自行连接识别网站。校对时的音频与文字暂存在页面内存；保存的偏好和词表在浏览器本地存储，勿在共享浏览器保存敏感词。插入后的文字由 DSH 按普通草稿处理。主机和云端各自的数据处理规则仍适用。
+- 插件不保存录音文件和转写历史。千问由 DSH 主机启动，使用仅监听 `127.0.0.1` 随机端口的离线进程和临时访问凭证，无需云端密钥。校对时的音频与文字暂存在页面内存；保存的偏好和词表在浏览器本地存储，勿在共享浏览器保存敏感词。插入后的文字由 DSH 按普通草稿处理。主机和云端各自的数据处理规则仍适用。
 - **没有模型或服务**：检查 DSH「语音输入」是否启用并已准备模型，回到听写选项刷新引擎。**没有声音**：检查系统输入设备和麦克风权限；网页版需使用受信任的 HTTPS 或 localhost。说话太轻、强噪声和不间断长句可能影响切分及识别。
 
 ## MixVoice for DeepSeek Harness
 
 Dictate Chinese, English or both in the DSH composer. If a technical term sounds wrong, replay just that phrase, compare two local language hints, or type the correction. **Insert into draft** never sends the message.
 
-**Setup.** Use DSH `^0.4.0-rc.2` with **Plugins → Voice input** enabled. Prepare SenseVoice there first. Extract the source ZIP or clone this repository, then use **Plugins → Add plugin** to select the directory containing `package.json` and `cordis.patch.yml`. Keep a linked folder in place. The client is prebuilt. MixVoice supplies capture and review, not a new recognizer; it needs the stock speech service and does not change its defaults.
+**Setup.** Use DSH `^0.4.0-rc.2` with **Plugins → Voice input** enabled. Extract a release or clone this repository, then use **Plugins → Add plugin** to select the directory containing `package.json` and `cordis.patch.yml`. Keep a linked folder in place. The client is prebuilt. New takes prefer a ready local Qwen3-ASR 1.7B, otherwise local SenseVoice. Prepare SenseVoice in Voice input if you want the lightweight option. MixVoice does not change DSH's global selection.
+
+**Optional Qwen setup (Windows x64 DSH host).** With Node.js 22.14+ or 24, system `curl.exe` and `tar.exe`, and about 4 GB free, run `node scripts/setup-qwen.js` in the extracted plugin folder. Only this manual step downloads the [pinned, SHA-256 checked assets](host/assets.js): Qwen3-ASR 1.7B Q8_0 with its audio projector and llama.cpp b13844 Vulkan (~2.6 GB total, separate licenses). The default is `%USERPROFILE%\.mixvoice\models`; `--local` uses the plugin's `.models` folder instead, checked first. Insert outstanding dictation, then disable and re-enable MixVoice or restart DSH. Check **Dictate ▾ → Recognizer**. The offline worker uses a random authenticated loopback port, prefers a discrete Vulkan GPU and exits after three idle minutes. The first phrase can take several seconds. If loading fails, stop, finish or cancel pending work, select a prepared SenseVoice and retry the same phrase without re-recording.
 
 **Use.** Look for the waveform beside the composer. The arrow opens options without recording. Click **Dictate** or use `Ctrl+Alt+M` (`⌘⌥M` on macOS, subject to conflicts). Grant microphone permission and wait for **Listening**. Pause for captions; stop to review. Select automatic, Chinese or English recognition. On a bilingual host recognizer, **Compare ZH/EN** offers two readings of the same audio, not translations. They may agree. Nothing replaces your edit until you choose a result. You can restore the previous text. For a failed phrase, retry, type it or delete it. If the draft changed, place the cursor and confirm insertion again.
 
@@ -60,4 +75,17 @@ npm run check
 npm pack --ignore-scripts
 ```
 
-Tests cover audio framing and encoding, glossary behavior, provider checks, timeouts, cancellation, comparison and insertion. They do not open a microphone. Local smoke testing used synthetic Mandarin, English and mixed-language audio with Silero VAD and SenseVoiceSmall INT8. This is not an accuracy benchmark. Check the microphone, recognizer, focus-loss behavior and draft insertion on your device before relying on it.
+Tests cover audio framing, glossary behavior, provider selection, loopback transport, timeouts, cancellation, idle cleanup, comparison and insertion. They do not open a microphone or require the optional downloads. Check microphone audio, focus loss and draft insertion on your device.
+
+### 本地对照 / Local comparison (0.2.0)
+
+同一位说话人的 73 条公开英文朗读（1,150 词，约 8 分钟），**不是**用户麦克风实测或跨口音基准。千问在 35 条上错误更少，32 条持平，6 条更多。另测 6 条英文、4 条中英混说、2 条中文合成语音，归一化后千问 12 条匹配，SenseVoice 8 条匹配。例：`poll request on Gitthub` → `pull request on GitHub`。合成语音不计入英文词错率。
+
+| 英文朗读 / English reading | 词错率 / WER | 整段匹配 / Exact clips | 热启动中位耗时 / Warm median |
+| --- | ---: | ---: | ---: |
+| SenseVoiceSmall INT8 + Silero, CPU | 90 / 1,150 (7.83%) | 23 / 73 | 234 ms |
+| Qwen3-ASR 1.7B Q8_0, RTX 3060 Laptop 6 GB | 46 / 1,150 (4.00%) | 47 / 73 | 355–388 ms |
+
+- **Samples:** [LibriSpeech dummy, clean/validation](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy), all 73 clips, single reader 1272, median 5.6 s. This small sample does not predict other accents or microphone performance. Two clips exceeded the 18 s composer limit; this test passed whole clips to the recognizers, not through the microphone segmenter. On the other 71 clips, errors were 77 vs 37 over 1,039 words.
+- **Scoring:** same mono PCM16 16 kHz WAVs, automatic language, raw transcripts before glossary. Lowercase, convert curly apostrophes to straight ones, extract `[a-z0-9]+(?:'[a-z0-9]+)*` words and individual Chinese characters, then sum per-clip word edit distances and divide by the total reference word count. The 12 synthetic checks were scored separately (8 vs 12 exact).
+- **Timing:** local `sherpa-onnx-node` 1.13.8 with Silero VAD and SenseVoice (2 CPU threads) vs the DSH Qwen provider with Vulkan. Excludes capture, pause detection and UI. First Qwen request including file checks took 6.8–7.1 s. With flash attention disabled, Qwen returned identical text for all 85 clips in forward and reverse order on this device.

@@ -175,6 +175,7 @@ function joinPhrases(rows, paragraphs = false) {
 
 // src/recognition.js
 const LOCAL = 'sensevoice-local'
+const QWEN = 'mixvoice-qwen3-asr'
 const DEFAULTS = Object.freeze({ language: 'auto', pauseMs: 680, smart: true, paragraphs: false, glossary: '' })
 
 function optionsFrom(data) {
@@ -191,11 +192,18 @@ function providerIssue(catalog, id) {
   const provider = catalog?.providers.find(item => item.id === id)
   if (!provider || !id || id === 'auto') return 'missingProvider'
   if (provider.location !== 'cloud' && provider.location !== 'host-local') return 'missingProvider'
-  if (provider.preparation.phase === 'unavailable') return 'sign-in-required'
+  if (provider.preparation.phase === 'unavailable') return provider.location === 'cloud' ? 'sign-in-required' : 'service-unavailable'
   if (!['ready', 'standby', 'waking'].includes(provider.preparation.phase)) return 'prepare'
   const limit = phraseLimit(catalog)
   if (!Number.isSafeInteger(limit) || limit < 50) return 'invalid-audio'
   return ''
+}
+
+// Pick a local starting point only. A user-selected recognizer or an existing
+// take stays pinned even when the registry changes during a reconnect.
+function defaultLocal(catalog) {
+  const qwen = catalog?.providers.find(p => p.id === QWEN)
+  return qwen?.location === 'host-local' && !providerIssue(catalog, QWEN) ? QWEN : LOCAL
 }
 
 // Never inherit DSH's automatic provider. Cloud consent is in memory, per take.
@@ -319,7 +327,7 @@ function preferences() {
 }
 
 const initial = () => ({
-  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, consent: '',
+  phase: 'closed', rows: [], note: '', catalog: null, providerId: LOCAL, picked: false, consent: '',
   settings: false, changed: false, elapsed: 0, level: 0, asking: false, loading: false,
 })
 const isLive = phase => ['checking', 'starting', 'recording'].includes(phase)
@@ -328,6 +336,13 @@ const isLive = phase => ['checking', 'starting', 'recording'].includes(phase)
 function canCompare(catalog, id) {
   const engine = catalog?.providers.find(p => p.id === id)
   return engine?.location === 'host-local' && ['zh', 'en'].every(lang => engine.languages.includes(lang))
+}
+
+function suggestSenseVoice({ phase, loading, catalog, providerId, rows }) {
+  return phase === 'review' && !loading && providerId === QWEN && !rows.some(row => row.busy)
+    && catalog?.providers.some(p => p.id === LOCAL && p.location === 'host-local') && !providerIssue(catalog, LOCAL)
+    && rows.some(row => row.failedChoice?.providerId === QWEN && row.failedChoice.location === 'host-local'
+      && ['failed', 'service-unavailable', 'timeout'].includes(row.error))
 }
 
 function controller(api, capture = microphone, prefs = preferences(), foreground = () => !document.hidden && document.hasFocus()) {
@@ -341,6 +356,10 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
   const find = id => state.rows.find(row => row.id === id)
   const update = (id, change) => patch({ rows: state.rows.map(row => row.id === id ? { ...row, ...change } : row) })
   const plan = () => planFor(state.catalog, state.providerId, state.prefs.language, state.consent)
+  function setCatalog(catalog) {
+    const providerId = state.picked || state.rows.length ? state.providerId : defaultLocal(catalog)
+    patch({ catalog, providerId, loading: false })
+  }
   function enqueue(row, choice, compare = false) {
     queue ??= recognitionQueue((task, signal) => recognize(api, task.samples, task.choice, signal), ({ id, choice, compare }, result) => {
       const current = find(id)
@@ -350,11 +369,11 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
           choice, ...result, text: result.error ? '' : normalize(result.raw),
         } : option)
         update(id, { alternatives, busy: alternatives.some(option => option.pending) })
-      } else if (result.error) update(id, { busy: false, error: result.error })
+      } else if (result.error) update(id, { busy: false, error: result.error, failedChoice: choice })
       else {
         const text = normalize(result.raw)
         const previous = current.text && current.text !== text ? current.text : current.previous
-        update(id, { busy: false, error: '', raw: result.raw, text, edited: false, previous, choice })
+        update(id, { busy: false, error: '', failedChoice: null, raw: result.raw, text, edited: false, previous, choice })
       }
     })
     queue.add({ id: row.id, samples: row.samples, choice, compare })
@@ -404,7 +423,7 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
       const catalog = await api.catalog(checker.signal)
       if (token !== request) return false
       clearTimeout(timer)
-      patch({ catalog, loading: false })
+      setCatalog(catalog)
       return true
     } catch (error) {
       if (token === request) { clearTimeout(timer); patch({ catalog: null, note: failure(error), loading: false }) }
@@ -430,7 +449,7 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
       const catalog = await api.catalog(checker.signal)
       if (token !== request) return
       clearTimeout(timer)
-      patch({ catalog })
+      setCatalog(catalog)
       choice = plan()
     } catch (error) {
       if (token === request) stop(failure(error))
@@ -499,7 +518,7 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
     const option = row?.alternatives?.find(item => item.choice.language === language)
     if (state.phase !== 'review' || row?.busy || !option?.text) return
     const { text, choice, raw } = option
-    update(id, { text, choice, raw, error: '', edited: false, previous: row.text || row.previous, alternatives: null })
+    update(id, { text, choice, raw, error: '', failedChoice: null, edited: false, previous: row.text || row.previous, alternatives: null })
   }
   function save(values) {
     const prefs = optionsFrom(values)
@@ -534,7 +553,11 @@ function controller(api, capture = microphone, prefs = preferences(), foreground
     close() { if (state.rows.length || isLive(state.phase)) { stop(); patch({ asking: true }) } else discard() },
     keep() { patch({ asking: false }) },
     settings(settings) { patch({ settings }) },
-    provider(providerId) { patch({ providerId, consent: '', note: '' }) },
+    provider(providerId) {
+      if (isLive(state.phase) || state.loading || state.rows.some(row => row.busy)) return
+      patch({ providerId, picked: true, consent: '', note: '',
+        rows: state.rows.map(row => row.alternatives ? { ...row, alternatives: null } : row) })
+    },
     confirmCloud(allow) { patch({ consent: allow ? state.providerId : '', note: '' }) },
     language(language) { patch({ prefs: { ...state.prefs, language }, note: '' }) },
     edit(id, text) {
@@ -558,7 +581,9 @@ const zh = {
   ready: '点「开始听写」，看到「正在听」再说话。',
   remaining: '还有 {n} 句待识别', cancelPending: '取消剩余识别，保留录音', cancelled: '已取消识别，可回听、重试或补写。',
   privacy: '本地识别在 DSH 主机上运行。不会自动发送消息，切换会话或刷新前请先插入草稿。', edited: '已编辑',
-  listen: '停顿片刻就会出字。说完点「停止」。', pending: '正在识别…',
+  listen: '停顿后开始识别。说完点「停止」。', pending: '正在识别…',
+  qwenWait: '千问正在 DSH 主机上识别。首次或闲置后加载模型可能较慢。',
+  qwenRetry: '可在上方切换到 SenseVoice，再点该句的「重识别」，不用重录。',
   review: '点文字可修改，重识别只处理这一句。', phrase: '第 {n} 句',
   play: '回听', stopPlay: '停止播放', playbackFailed: '无法播放，请检查音频输出。',
   retry: '重识别', remove: '删除', previous: '恢复上一版', original: '用原文',
@@ -599,6 +624,8 @@ const en = {
   remaining: 'Phrases left: {n}', cancelPending: 'Cancel pending, keep audio', cancelled: 'Cancelled. Play, retry or type this phrase.',
   privacy: 'Local runs on the DSH host. No automatic sending. Insert before switching sessions or reloading.', edited: 'Edited',
   pending: 'Transcribing…', review: 'Edit any phrase or retry just that audio.', phrase: 'Phrase {n}',
+  qwenWait: 'Qwen is transcribing on the DSH host. The first phrase after startup or idle may take longer.',
+  qwenRetry: 'Switch to SenseVoice above and retry the phrase without recording again.',
   play: 'Play', stopPlay: 'Stop playback', playbackFailed: 'Playback failed. Check your output device.',
   retry: 'Retry', remove: 'Delete', previous: 'Restore previous', original: 'Use original',
   compare: 'Compare ZH/EN', hide: 'Hide comparison', compareHint: 'On host · Choose a result to replace this phrase. You can restore the previous text.',
@@ -746,6 +773,8 @@ function createViews(React) {
   function Phrase({ t, model, row, index, live, playing, play, allowRetry, allowCompare }) {
     const [deleting, ask] = useState(false)
     const label = t('phrase', { n: index + 1 })
+    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === QWEN ? 'Qwen3-ASR'
+      : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
     return h('div', { className: 'mxv-row' },
       row.busy && !row.text ? small(t('pending')) : h('textarea', {
         'aria-label': label, rows: Math.max(1, Math.min(4, Math.ceil(row.text.length / 46))),
@@ -760,7 +789,7 @@ function createViews(React) {
           key: choice.language, disabled: row.busy || !text || row.text === text,
         }))),
       h('div', { className: 'mxv-actions' },
-        small(`${String(index + 1).padStart(2, '0')} · ${(row.samples.length / RATE).toFixed(1)}s · ${t(row.choice.location === 'cloud' ? 'cloud' : 'local')}`),
+        small(`${String(index + 1).padStart(2, '0')} · ${(row.samples.length / RATE).toFixed(1)}s · ${origin}`),
         row.edited && row.text.trim() && small(t('edited')),
         h('div', { className: 'mxv-space' }),
         row.busy && row.text && small(t('pending')),
@@ -814,6 +843,7 @@ function createViews(React) {
     const providers = catalog?.providers ?? []
     const provider = providers.find(p => p.id === providerId)
     const cloud = provider?.location === 'cloud'
+    const qwen = providerId === QWEN && provider?.location === 'host-local'
     const issue = model.issue(), warning = note || issue
     const allow = !!provider && !issue && (!cloud || consent === providerId) && !state.loading
     const allowCompare = allow && canCompare(catalog, providerId)
@@ -833,6 +863,8 @@ function createViews(React) {
       cloud && check(t('cloudConfirm'), consent === providerId, model.confirmCloud, live || busy || checking),
       hint && small(t('autoOnly')),
       processing && h('progress', { 'aria-label': t('processing') }),
+      qwen && busy && small(t('qwenWait')),
+      suggestSenseVoice(state) && small(t('qwenRetry')),
       message && h('div', { role: 'status' }, t(message)),
       !checking && warning && h('div', { role: 'status', className: 'mxv-bar' },
         h('span', null, t(warning)),
@@ -877,8 +909,8 @@ function createViews(React) {
 
 // src/plugin.js
 // The shipped Voice input bundle owns this optional Remote (including its auth,
-// cancellation and readiness). Never mount a competing provider or change selection.
-function speechApi(ctx) {
+// cancellation and readiness). Never replace the Remote or change global selection.
+function speechApi(ctx, hints) {
   function remote() {
     // An uncompiled client module must use the registered, flat namespace key.
     const speech = ctx.get('remote:speech')
@@ -891,6 +923,8 @@ function speechApi(ctx) {
       const response = await remote().catalog()
       signal.throwIfAborted()
       if (!response.ok) throw new Error('service-unavailable')
+      const catalog = response.value, id = defaultLocal(catalog)
+      hints.update({ engine: catalog.providers.find(p => p.id === id)?.name ?? '', issue: providerIssue(catalog, id) })
       return response.value
     },
     transcribe(request, signal) { return remote().transcribe(request, signal) },
@@ -932,7 +966,11 @@ function entryHints() {
   return {
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
     snapshot: () => state,
-    update(patch) { state = { ...state, ...patch }; for (const fn of subscribers) fn() },
+    update(patch) {
+      if (Object.keys(patch).every(key => state[key] === patch[key])) return
+      state = { ...state, ...patch }
+      for (const fn of subscribers) fn()
+    },
   }
 }
 
@@ -942,13 +980,13 @@ function plugin(React) {
     inject: ['slots', 'locale', 'remote'],
     apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh, en }))
-      const api = speechApi(ctx), sessions = new Map(), mounted = new Set(), hints = entryHints()
+      const hints = entryHints(), api = speechApi(ctx, hints), sessions = new Map(), mounted = new Set()
       ctx.inject(['remote:speech'], scope => {
         scope.effect(() => {
           const check = new AbortController()
-          const probe = () => api.catalog(check.signal).then(catalog => {
-            if (!check.signal.aborted) hints.update({ engine: catalog.providers.find(p => p.id === LOCAL)?.name ?? '', issue: providerIssue(catalog, LOCAL) })
-          }).catch(error => { if (!check.signal.aborted) hints.update({ engine: '', issue: error?.message === 'missingService' ? 'missingService' : 'service-unavailable' }) })
+          const probe = () => api.catalog(check.signal).catch(error => {
+            if (!check.signal.aborted) hints.update({ engine: '', issue: error?.message === 'missingService' ? 'missingService' : 'service-unavailable' })
+          })
           void probe()
           scope.on('connection/reset', () => { void probe() })
           return () => { check.abort(); hints.update({ engine: '', issue: 'missingService' }) }

@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as turn } from 'node:timers/promises'
-import { controller } from '../src/controller.js'
-import { LOCAL, optionsFrom } from '../src/recognition.js'
+import { controller, suggestSenseVoice } from '../src/controller.js'
+import { LOCAL, QWEN, optionsFrom } from '../src/recognition.js'
 import { zh, en } from '../src/locale.js'
 
 const local = { id: LOCAL, location: 'host-local', languages: ['auto', 'zh', 'en'], preparation: { phase: 'ready' } }
@@ -230,4 +230,43 @@ test('empty recognition blocks insertion until repaired or removed', async t => 
 test('Chinese and English messages cover the same keys and placeholders', () => {
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
   for (const key of Object.keys(zh)) assert.deepEqual(zh[key].match(/\{\w+\}/g), en[key].match(/\{\w+\}/g), key)
+})
+
+test('direct start uses Qwen; retry with SenseVoice reuses audio and preserves the manual selection', async t => {
+  const { io, start, state, speak, model } = setup(t)
+  const qwen = { ...local, id: QWEN }
+  io.catalog = async () => ({ ...catalog, providers: [cloud, local, qwen] })
+  io.decode = async () => ({ ok: false, error: new Error('engine failed') })
+  await start(); speak(); model.stop(); await turn()
+  assert.equal(io.requests[0].providerId, QWEN)
+  assert.equal(state().rows[0].error, 'failed')
+  assert.equal(suggestSenseVoice(state()), true)
+  assert.equal(suggestSenseVoice({ ...state(), phase: 'recording' }), false)
+  assert.equal(suggestSenseVoice({ ...state(), catalog: { ...catalog, providers: [cloud, qwen] } }), false)
+  assert.equal(io.requests.length, 1)
+  model.provider(LOCAL); await model.refresh()
+  io.decode = async () => result('in English')
+  model.retry(1); await turn()
+  assert.equal(io.requests[1].providerId, LOCAL)
+  assert.equal(io.requests[0].audioBase64, io.requests[1].audioBase64)
+  assert.equal(state().rows[0].text, 'in English')
+  await start(); assert.equal(state().providerId, LOCAL)
+  model.stop(); model.discard()
+  await start(); assert.equal(state().providerId, QWEN)
+})
+
+test('switching engines drops old alternatives but keeps the transcript and the actual failure source', async t => {
+  const { io, start, state, speak, model } = setup(t)
+  io.catalog = async () => ({ ...catalog, providers: [local, { ...local, id: QWEN }] })
+  await start(); speak(); model.stop(); await turn()
+  model.compare(1); await turn()
+  assert.equal(state().rows[0].alternatives.length, 2)
+  model.provider(LOCAL)
+  assert.equal(state().rows[0].alternatives, null)
+  io.decode = async () => { throw new Error('unavailable') }
+  model.retry(1); await turn()
+  model.provider(QWEN)
+  assert.equal(state().rows[0].choice.providerId, QWEN)
+  assert.equal(state().rows[0].failedChoice.providerId, LOCAL)
+  assert.equal(suggestSenseVoice(state()), false)
 })

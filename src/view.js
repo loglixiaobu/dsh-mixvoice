@@ -1,6 +1,7 @@
 import { RATE } from './audio.js'
-import { isLive, ROW_LIMIT, canCompare } from './controller.js'
+import { isLive, ROW_LIMIT, canCompare, suggestSenseVoice } from './controller.js'
 import { joinPhrases, readRules } from './text.js'
+import { LOCAL, QWEN } from './recognition.js'
 import { css } from './style.js'
 
 export function createViews(React) {
@@ -64,6 +65,8 @@ export function createViews(React) {
   function Phrase({ t, model, row, index, live, playing, play, allowRetry, allowCompare }) {
     const [deleting, ask] = useState(false)
     const label = t('phrase', { n: index + 1 })
+    const origin = row.choice.location === 'cloud' ? t('cloud') : row.choice.providerId === QWEN ? 'Qwen3-ASR'
+      : row.choice.providerId === LOCAL ? 'SenseVoice' : t('local')
     return h('div', { className: 'mxv-row' },
       row.busy && !row.text ? small(t('pending')) : h('textarea', {
         'aria-label': label, rows: Math.max(1, Math.min(4, Math.ceil(row.text.length / 46))),
@@ -78,7 +81,7 @@ export function createViews(React) {
           key: choice.language, disabled: row.busy || !text || row.text === text,
         }))),
       h('div', { className: 'mxv-actions' },
-        small(`${String(index + 1).padStart(2, '0')} · ${(row.samples.length / RATE).toFixed(1)}s · ${t(row.choice.location === 'cloud' ? 'cloud' : 'local')}`),
+        small(`${String(index + 1).padStart(2, '0')} · ${(row.samples.length / RATE).toFixed(1)}s · ${origin}`),
         row.edited && row.text.trim() && small(t('edited')),
         h('div', { className: 'mxv-space' }),
         row.busy && row.text && small(t('pending')),
@@ -132,6 +135,7 @@ export function createViews(React) {
     const providers = catalog?.providers ?? []
     const provider = providers.find(p => p.id === providerId)
     const cloud = provider?.location === 'cloud'
+    const qwen = providerId === QWEN && provider?.location === 'host-local'
     const issue = model.issue(), warning = note || issue
     const allow = !!provider && !issue && (!cloud || consent === providerId) && !state.loading
     const allowCompare = allow && canCompare(catalog, providerId)
@@ -151,6 +155,8 @@ export function createViews(React) {
       cloud && check(t('cloudConfirm'), consent === providerId, model.confirmCloud, live || busy || checking),
       hint && small(t('autoOnly')),
       processing && h('progress', { 'aria-label': t('processing') }),
+      qwen && busy && small(t('qwenWait')),
+      suggestSenseVoice(state) && small(t('qwenRetry')),
       message && h('div', { role: 'status' }, t(message)),
       !checking && warning && h('div', { role: 'status', className: 'mxv-bar' },
         h('span', null, t(warning)),

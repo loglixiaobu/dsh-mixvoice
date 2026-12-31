@@ -1,11 +1,11 @@
 import { createViews } from './view.js'
 import { controller, isLive } from './controller.js'
-import { LOCAL, providerIssue } from './recognition.js'
+import { defaultLocal, providerIssue } from './recognition.js'
 import { NS, en, zh } from './locale.js'
 
 // The shipped Voice input bundle owns this optional Remote (including its auth,
-// cancellation and readiness). Never mount a competing provider or change selection.
-function speechApi(ctx) {
+// cancellation and readiness). Never replace the Remote or change global selection.
+function speechApi(ctx, hints) {
   function remote() {
     // An uncompiled client module must use the registered, flat namespace key.
     const speech = ctx.get('remote:speech')
@@ -18,6 +18,8 @@ function speechApi(ctx) {
       const response = await remote().catalog()
       signal.throwIfAborted()
       if (!response.ok) throw new Error('service-unavailable')
+      const catalog = response.value, id = defaultLocal(catalog)
+      hints.update({ engine: catalog.providers.find(p => p.id === id)?.name ?? '', issue: providerIssue(catalog, id) })
       return response.value
     },
     transcribe(request, signal) { return remote().transcribe(request, signal) },
@@ -59,7 +61,11 @@ function entryHints() {
   return {
     subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn) },
     snapshot: () => state,
-    update(patch) { state = { ...state, ...patch }; for (const fn of subscribers) fn() },
+    update(patch) {
+      if (Object.keys(patch).every(key => state[key] === patch[key])) return
+      state = { ...state, ...patch }
+      for (const fn of subscribers) fn()
+    },
   }
 }
 
@@ -69,13 +75,13 @@ export function plugin(React) {
     inject: ['slots', 'locale', 'remote'],
     apply(ctx) {
       ctx.effect(() => ctx.locale.register(NS, { zh, en }))
-      const api = speechApi(ctx), sessions = new Map(), mounted = new Set(), hints = entryHints()
+      const hints = entryHints(), api = speechApi(ctx, hints), sessions = new Map(), mounted = new Set()
       ctx.inject(['remote:speech'], scope => {
         scope.effect(() => {
           const check = new AbortController()
-          const probe = () => api.catalog(check.signal).then(catalog => {
-            if (!check.signal.aborted) hints.update({ engine: catalog.providers.find(p => p.id === LOCAL)?.name ?? '', issue: providerIssue(catalog, LOCAL) })
-          }).catch(error => { if (!check.signal.aborted) hints.update({ engine: '', issue: error?.message === 'missingService' ? 'missingService' : 'service-unavailable' }) })
+          const probe = () => api.catalog(check.signal).catch(error => {
+            if (!check.signal.aborted) hints.update({ engine: '', issue: error?.message === 'missingService' ? 'missingService' : 'service-unavailable' })
+          })
           void probe()
           scope.on('connection/reset', () => { void probe() })
           return () => { check.abort(); hints.update({ engine: '', issue: 'missingService' }) }

@@ -1,6 +1,7 @@
 import { encodeAudio, phraseLimit } from './audio.js'
 
 export const LOCAL = 'sensevoice-local'
+export const QWEN = 'mixvoice-qwen3-asr'
 export const DEFAULTS = Object.freeze({ language: 'auto', pauseMs: 680, smart: true, paragraphs: false, glossary: '' })
 
 export function optionsFrom(data) {
@@ -17,11 +18,18 @@ export function providerIssue(catalog, id) {
   const provider = catalog?.providers.find(item => item.id === id)
   if (!provider || !id || id === 'auto') return 'missingProvider'
   if (provider.location !== 'cloud' && provider.location !== 'host-local') return 'missingProvider'
-  if (provider.preparation.phase === 'unavailable') return 'sign-in-required'
+  if (provider.preparation.phase === 'unavailable') return provider.location === 'cloud' ? 'sign-in-required' : 'service-unavailable'
   if (!['ready', 'standby', 'waking'].includes(provider.preparation.phase)) return 'prepare'
   const limit = phraseLimit(catalog)
   if (!Number.isSafeInteger(limit) || limit < 50) return 'invalid-audio'
   return ''
+}
+
+// Pick a local starting point only. A user-selected recognizer or an existing
+// take stays pinned even when the registry changes during a reconnect.
+export function defaultLocal(catalog) {
+  const qwen = catalog?.providers.find(p => p.id === QWEN)
+  return qwen?.location === 'host-local' && !providerIssue(catalog, QWEN) ? QWEN : LOCAL
 }
 
 // Never inherit DSH's automatic provider. Cloud consent is in memory, per take.
