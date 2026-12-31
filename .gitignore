@@ -1,0 +1,7 @@
+node_modules/
+*.tgz
+*.wav
+*.pcm
+.env*
+coverage/
+.DS_Store

@@ -1,0 +1,32 @@
+{
+  "name": "dsh-mixvoice",
+  "version": "0.1.0",
+  "description": "Chinese and English dictation with pause-based captions, a personal glossary and per-phrase review in DeepSeek Harness.",
+  "type": "module",
+  "license": "MIT",
+  "author": "loglixiaobu",
+  "repository": { "type": "git", "url": "git+https://github.com/loglixiaobu/dsh-mixvoice.git" },
+  "keywords": ["dsh-plugin", "dictation", "speech-to-text", "chinese", "english"],
+  "engines": { "dsh": "^0.4.0-rc.2" },
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/build.js --check && node --check index.js && node --check client.js && npm test"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-locale", "@deepseek-ai/dsh-api-remotes"]
+    }
+  }
+}

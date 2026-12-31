@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="mixvoice-waves" x1="6" y1="11" x2="30" y2="26" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#18b7bb"/><stop offset=".58" stop-color="#3679eb"/><stop offset="1" stop-color="#675dea"/>
+    </linearGradient>
+  </defs>
+  <path d="M7.5 16.75v3.5 M12.75 12v12 M18 7.75v20.5 M23.25 11.25v11.5 M28.5 15v4.5" fill="none" stroke="url(#mixvoice-waves)" stroke-width="3.75" stroke-linecap="round"/>
+</svg>

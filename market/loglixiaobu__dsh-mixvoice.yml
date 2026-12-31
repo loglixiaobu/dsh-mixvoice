@@ -1,0 +1,7 @@
+url: https://github.com/loglixiaobu/dsh-mixvoice
+name: loglixiaobu/dsh-mixvoice
+category: voice
+description:
+  en: Dictate Chinese and English with DSH Voice input, compare local language hints for a phrase, apply a personal glossary and review before inserting into the draft.
+  zh: 借助 DSH 语音输入进行中英听写，逐句回听、在本地比对中英文识别结果，应用个人词表后校对并插入草稿。
+tarball: https://github.com/loglixiaobu/dsh-mixvoice/releases/download/v0.1.0/dsh-mixvoice-0.1.0.tgz

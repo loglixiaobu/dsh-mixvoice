@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MixVoice dictation",
+    "description": "Click the waveform by the composer. Pause for captions, then stop to play, edit or compare Chinese and English readings of a phrase locally. Insert into draft never sends a message. Requires DSH Voice input. Prepare SenseVoice on the DSH host for local recognition. Only explicit cloud approval routes audio to a cloud provider; charges may apply. The glossary stays in this browser. Closing dictation or disabling the plugin clears uninserted content."
+  }
+}
